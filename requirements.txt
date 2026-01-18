@@ -1,0 +1,6 @@
+PyQt5
+requests
+ollama
+pydantic
+mcp
+aiohttp

@@ -1,0 +1,47 @@
+import sys
+import os
+
+# Add project root to sys.path
+sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from PyQt5.QtWidgets import QApplication
+from src.gui.pet_window import PetWindow
+from src.gui.settings_window import SettingsWindow
+from src.gui.chat_window import ChatWindow
+from src.core.agent import Agent
+
+def main():
+    app = QApplication(sys.argv)
+    app.setQuitOnLastWindowClosed(False) # Prevent app from exiting when closing auxiliary windows
+    
+    # Initialize Core
+    # We initialize agent lazily or in a background thread if it takes too long, 
+    # but for now synchronous is fine as we expect local connections.
+    agent = Agent()
+    
+    # Create Windows
+    pet = PetWindow()
+    settings = SettingsWindow()
+    chat = ChatWindow(agent)
+    
+    # Connect signals
+    pet.open_settings_signal.connect(settings.show)
+    pet.open_chat_signal.connect(chat.show)
+    
+    # Reload when settings are saved
+    settings.settings_saved.connect(agent.reload)
+    settings.settings_saved.connect(pet.reload_config)
+    
+    pet.show()
+    
+    # Cleanup on exit
+    def cleanup():
+        for client in agent.mcp_clients:
+            client.close()
+            
+    app.aboutToQuit.connect(cleanup)
+    
+    sys.exit(app.exec_())
+
+if __name__ == "__main__":
+    main()
