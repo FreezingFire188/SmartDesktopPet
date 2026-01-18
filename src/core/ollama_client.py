@@ -3,9 +3,10 @@ import json
 from typing import Generator, List, Dict, Any
 
 class OllamaClient:
-    def __init__(self, base_url: str, model: str):
+    def __init__(self, base_url: str, model: str, options: Dict[str, Any] = None):
         self.base_url = base_url.rstrip('/')
         self.model = model
+        self.options = options or {}
 
     def chat(self, messages: List[Dict[str, str]], tools: List[Dict[str, Any]] = None) -> Generator[str, None, None]:
         """
@@ -17,18 +18,7 @@ class OllamaClient:
             "model": self.model,
             "messages": messages,
             "stream": True,
-            "options": {
-                "num_predict": 2048, # Limit output length to prevent infinite loops
-                "stop": [
-                    "<|user|>", "<|assistant|>", "<|system|>", 
-                    "User:", "Assistant:", 
-                    "<｜User｜>", "<｜Assistant｜>", # Potential full-width variants
-                    "<|start_header_id|>", "<|end_header_id|>", 
-                    "<|im_start|>", "<|im_end|>"
-                ],
-                "temperature": 0.7, # Slightly reduce creativity to stay on track
-                "repeat_penalty": 1.1 # Reduce repetition
-            }
+            "options": self.options
         }
         
         # Note: Not all Ollama models support tools in the API yet in a standard way compatible with all clients.
@@ -67,7 +57,8 @@ class OllamaClient:
         payload = {
             "model": self.model,
             "messages": messages,
-            "stream": False
+            "stream": False,
+            "options": self.options
         }
         if tools:
             payload["tools"] = tools

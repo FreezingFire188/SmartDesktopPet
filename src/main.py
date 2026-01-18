@@ -1,6 +1,9 @@
 import sys
 import os
 
+# Suppress Qt warning about missing MIME database
+os.environ["QT_LOGGING_RULES"] = "*.debug=false;qt.qpa.fonts.warning=false;qt.core.qmetaobject.warning=false"
+
 # Add project root to sys.path
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -20,13 +23,14 @@ def main():
     agent = Agent()
     
     # Create Windows
-    pet = PetWindow()
+    pet = PetWindow(agent)
     settings = SettingsWindow()
     chat = ChatWindow(agent)
     
     # Connect signals
     pet.open_settings_signal.connect(settings.show)
     pet.open_chat_signal.connect(chat.show)
+    chat.state_changed.connect(pet.change_state)
     
     # Reload when settings are saved
     settings.settings_saved.connect(agent.reload)

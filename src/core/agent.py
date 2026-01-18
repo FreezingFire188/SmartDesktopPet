@@ -3,6 +3,7 @@ from typing import List, Dict, Any, Generator
 from src.core.ollama_client import OllamaClient
 from src.core.mcp_client import MCPClient
 from src.config import config_manager
+from src.utils.text_filter import ThinkingFilter, StopSequenceFilter, remove_think_tag
 
 class Agent:
     def __init__(self):
@@ -16,6 +17,21 @@ class Agent:
         self.reload()
 
     def reload(self):
+        # Update Ollama client with new config
+        self.config = config_manager.get_config()
+        options = {
+            "temperature": self.config.ollama.temperature,
+            "num_predict": self.config.ollama.num_predict,
+            "top_p": self.config.ollama.top_p,
+            "repeat_penalty": self.config.ollama.repeat_penalty,
+            "stop": self.config.ollama.stop
+        }
+        self.ollama = OllamaClient(
+            self.config.ollama.base_url, 
+            self.config.ollama.model,
+            options=options
+        )
+
         # Close existing clients
         for client in self.mcp_clients:
             client.close()
@@ -110,14 +126,43 @@ class Agent:
                     continue
                 else:
                     # Final response (text only)
+                    content = remove_think_tag(content)
+                    # Double check for stop tokens in non-stream response
+                    for stop in self.config.ollama.stop:
+                        if stop in content:
+                            content = content.split(stop)[0]
+                    
                     self.history.append({"role": "assistant", "content": content})
                     yield content
                     break
             else:
                 # No tools, just stream normal chat
                 full_content = ""
+                think_filter = ThinkingFilter()
+                stop_filter = StopSequenceFilter(self.config.ollama.stop)
+                
                 for chunk in self.ollama.chat(self.history):
-                    full_content += chunk
-                    yield chunk
+                    filtered_chunk = think_filter.process(chunk)
+                    if filtered_chunk:
+                        # Pass through stop filter
+                        final_chunk = stop_filter.process(filtered_chunk)
+                        if final_chunk:
+                            full_content += final_chunk
+                            yield final_chunk
+                
+                # Flush thinking filter
+                remaining = think_filter.flush()
+                if remaining:
+                    final_chunk = stop_filter.process(remaining)
+                    if final_chunk:
+                        full_content += final_chunk
+                        yield final_chunk
+                
+                # Flush stop filter
+                remaining_stop = stop_filter.flush()
+                if remaining_stop:
+                    full_content += remaining_stop
+                    yield remaining_stop
+
                 self.history.append({"role": "assistant", "content": full_content})
                 break

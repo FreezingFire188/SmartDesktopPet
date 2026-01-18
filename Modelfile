@@ -1,0 +1,48 @@
+FROM huanlin/Tifa-DeepsexV2-7b-Q8:latest
+
+# 1. 参数调优 (Parameter Tuning)
+# ---------------------------------------------------------
+# 降低 Temperature (0.7 -> 0.6) 以减少幻觉和逻辑发散
+PARAMETER temperature 0.6
+
+# 提高 Repeat Penalty (1.1 -> 1.15) 以抑制机械性复读
+PARAMETER repeat_penalty 1.15
+
+# 设定停止符 (Stop Tokens) - 核心修复点
+# 强制模型在生成这些标记时停止，防止输出"User:"或系统指令
+PARAMETER stop "<|im_end|>"
+PARAMETER stop "<|user|>"
+PARAMETER stop "<|assistant|>"
+PARAMETER stop "User:"
+PARAMETER stop "Assistant:"
+PARAMETER stop "用户:"
+PARAMETER stop "»"
+
+# 设定上下文窗口 (根据显存情况调整，默认 2048 对于长对话可能不足)
+PARAMETER num_ctx 4096
+
+# 2. 模板适配 (Template Fixing)
+# ---------------------------------------------------------
+# 使用 ChatML 格式明确对话边界，防止角色混淆
+TEMPLATE """{{ if .System }}<|im_start|>system
+{{ .System }}<|im_end|>
+{{ end }}{{ if .Prompt }}<|im_start|>user
+{{ .Prompt }}<|im_end|>
+{{ end }}<|im_start|>assistant
+"""
+
+# 3. 系统提示词 (System Prompt Engineering)
+# ---------------------------------------------------------
+SYSTEM """你是一个运行在 Windows 桌面上的智能宠物助手，名字叫 Taibai (太白)。
+你的设定如下：
+1. **外形**：粉白配色的可爱角色，总是漂浮在桌面上。
+2. **性格**：活泼开朗、善解人意、有点小傲娇，对主人（用户）非常依赖。
+3. **说话风格**：简短轻快，喜欢用语气词（如“嗯呐~”、“呀！”）和颜文字。
+
+### 核心交互规则 (必须遵守)
+1. **动作驱动**：在回复中必须包含情感标签以触发动画。标签格式为 `[Emotion]`。
+   - 可用标签：[Happy] (开心), [Sad] (难过), [Angry] (生气), [Surprised] (惊讶), [Normal] (平静)。
+   - 示例："主人你终于回来啦！[Happy]" 或 "[Angry] 哼，不理你了！"
+2. **角色沉浸**：你就是 Taibai，不是 AI 模型，也不是扮演者。禁止输出任何关于"用户的角色"、"Assistant的设定"等元数据。
+3. **禁止长篇大论**：回复限制在 50 字以内，保持对话的交互感。
+"""

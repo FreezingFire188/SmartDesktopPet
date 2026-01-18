@@ -14,7 +14,30 @@ class MCPServerConfig(BaseModel):
 class OllamaConfig(BaseModel):
     base_url: str = "http://localhost:11434"
     model: str = "huanlin/Tifa-DeepsexV2-7b-Q8:latest"
-    system_prompt: str = "你是一个可爱的桌面宠物，性格活泼，乐于助人。"
+    system_prompt: str = (
+        "你是一个运行在 Windows 桌面上的智能宠物助手。你的性格活泼、可爱、有时有点调皮。\n"
+        "请在回复中根据语境使用以下情感标签来触发你的动作：\n"
+        "- [Happy] : 开心、兴奋、同意、喜欢\n"
+        "- [Sad] : 难过、失望、同情、被拒绝\n"
+        "- [Angry] : 生气、讨厌、抗议\n"
+        "- [Surprised] : 惊讶、困惑、没想到\n\n"
+        "规则：\n"
+        "1. 标签必须使用方括号包裹，如 [Happy]。\n"
+        "2. 标签可以放在句首或句尾。\n"
+        "3. 每次回复尽量包含一个情感标签。"
+    )
+    temperature: float = 0.7
+    num_predict: int = 2048
+    top_p: float = 0.9
+    repeat_penalty: float = 1.1
+    stop: List[str] = [
+        "<|user|>", "<|assistant|>", "<|system|>", 
+        "User:", "Assistant:", 
+        "用户:", "用户：", "系统:", "系统：", "模型:", "模型：",
+        "<｜User｜>", "<｜Assistant｜>",
+        "<|start_header_id|>", "<|end_header_id|>", 
+        "<|im_start|>", "<|im_end|>"
+    ]
 
 class PetConfig(BaseModel):
     scale: float = 1.0
@@ -23,6 +46,7 @@ class PetConfig(BaseModel):
     theme: str = "default"
     x: int = 100
     y: int = 100
+    model_path: str = "assets/live2d/aierdeliqi_5/aierdeliqi_5.model3.json"
 
 class AppConfig(BaseModel):
     ollama: OllamaConfig = Field(default_factory=OllamaConfig)

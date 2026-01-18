@@ -1,132 +1,366 @@
 import sys
-from PyQt5.QtWidgets import QWidget, QLabel, QVBoxLayout, QMenu, QAction, QApplication
-from PyQt5.QtCore import Qt, QPoint, pyqtSignal
-from PyQt5.QtGui import QPixmap, QPainter, QColor, QBrush
+import os
+from PyQt5.QtWidgets import QWidget, QVBoxLayout, QMenu, QAction, QApplication
+from PyQt5.QtCore import Qt, QPoint, pyqtSignal, QUrl, QTimer, QObject, pyqtSlot, QEvent
+from PyQt5.QtGui import QCursor, QMouseEvent, QPainterPath, QRegion, QBitmap, QPainter
+from PyQt5.QtWebEngineWidgets import QWebEngineView, QWebEnginePage, QWebEngineSettings
+from PyQt5.QtWebChannel import QWebChannel
 
 from src.config import config_manager
+from src.gui.overlay_widgets import ChatBubble, InputBar
+from src.gui.tray_icon import SystemTray
+from src.core.worker import ChatWorker
+
+class WebBridge(QObject):
+    """Bridge for JavaScript to Python communication"""
+    web_ready = pyqtSignal()
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+
+    @pyqtSlot(str)
+    def log(self, message):
+        print(f"[JS Log]: {message}")
+    
+    @pyqtSlot(str)
+    def clicked(self, area):
+        print(f"[JS Click]: {area}")
+        # Here we could trigger specific logic in python if needed
+        # e.g. self.parent().handle_click(area)
+
+    @pyqtSlot()
+    def on_web_ready(self):
+        print("[Bridge] Web content ready")
+        self.web_ready.emit()
 
 class PetWindow(QWidget):
     open_settings_signal = pyqtSignal()
     open_chat_signal = pyqtSignal()
 
-    def __init__(self):
+    def __init__(self, agent=None):
         super().__init__()
         self.config = config_manager.get_config()
-        self.initUI()
+        self.agent = agent
+        self.bridge = WebBridge()
         self.drag_position = QPoint()
+        self.drag_start_pos = QPoint()
+        self.is_dragging = False
+        self.is_web_ready = False
+        self.bridge.web_ready.connect(self.set_web_ready)
+        
+        self.initUI()
+        
+        # Initialize Overlays
+        self.chat_bubble = ChatBubble()
+        self.chat_bubble.closed.connect(self.stop_chat)
+        self.input_bar = InputBar()
+        self.input_bar.send_signal.connect(self.handle_user_input)
+        
+        # Mouse tracking timer
+        # Ref: UI Doc 4.1 Main View - Visual Tracking
+        self.track_timer = QTimer(self)
+        self.track_timer.timeout.connect(self.track_mouse)
+        self.track_timer.start(50) # 20 FPS
+
+        # Initialize System Tray
+        self.tray = SystemTray(self)
+        self.tray.restore_signal.connect(self.toggle_visibility)
+        self.tray.lock_signal.connect(self.set_lock_mode)
 
     def initUI(self):
         # Window Flags
+        # Ref: UI Doc 4.1 Main View - Frameless & Transparent
         self.setWindowFlags(Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool)
         self.setAttribute(Qt.WA_TranslucentBackground)
 
         # Layout
         self.layout = QVBoxLayout()
+        self.layout.setContentsMargins(0, 0, 0, 0)
         self.setLayout(self.layout)
 
-        # Pet Image/Representation
-        self.pet_label = QLabel(self)
-        self.pet_label.setAlignment(Qt.AlignCenter)
-        self.update_appearance()
+        # WebEngine
+        self.webview = QWebEngineView()
+        self.webview.page().setBackgroundColor(Qt.transparent)
         
-        self.layout.addWidget(self.pet_label)
+        # Enable local file access for Live2D resources
+        settings = self.webview.settings()
+        settings.setAttribute(QWebEngineSettings.LocalContentCanAccessRemoteUrls, True)
+        settings.setAttribute(QWebEngineSettings.LocalContentCanAccessFileUrls, True)
+        
+        # Setup WebChannel
+        self.channel = QWebChannel()
+        self.channel.registerObject("backend", self.bridge)
+        self.webview.page().setWebChannel(self.channel)
 
-        # Position
+        # Load Content
+        project_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+        html_path = os.path.join(project_root, "assets", "web", "index.html")
+        self.webview.setUrl(QUrl.fromLocalFile(html_path))
+        
+        # Install event filter to capture mouse events for dragging
+        # FocusProxy is the actual widget handling input in WebEngine
+        if self.webview.focusProxy():
+            self.webview.focusProxy().installEventFilter(self)
+        else:
+            self.webview.installEventFilter(self)
+
+        self.layout.addWidget(self.webview)
+
+        # Position & Size
         self.move(self.config.pet.x, self.config.pet.y)
-        self.resize(200, 200)
+        # Ref: Optimize size ratio to reduce transparency gap
+        # Changed from 500x500 to 350x550 to better fit vertical Live2D characters
+        self.resize(550, 550)
+        
+        # Apply initial mask
+        self.update_mask()
+        
+        # Save default flags for restoring from lock mode
+        self.default_flags = self.windowFlags()
 
-    def update_appearance(self):
-        # Placeholder for pet appearance
-        # Draws a blue circle with eyes
-        pixmap = QPixmap(150, 150)
-        pixmap.fill(Qt.transparent)
-        painter = QPainter(pixmap)
-        painter.setRenderHint(QPainter.Antialiasing)
-        
-        # Body
-        painter.setBrush(QBrush(QColor(100, 150, 250, 200)))
-        painter.setPen(Qt.NoPen)
-        painter.drawEllipse(0, 0, 150, 150)
-        
-        # Eyes
-        painter.setBrush(QBrush(Qt.white))
-        painter.drawEllipse(40, 50, 20, 20)
-        painter.drawEllipse(90, 50, 20, 20)
-        
-        # Pupils
-        painter.setBrush(QBrush(Qt.black))
-        painter.drawEllipse(48, 58, 8, 8)
-        painter.drawEllipse(98, 58, 8, 8)
-        
-        painter.end()
-        self.pet_label.setPixmap(pixmap)
+    def moveEvent(self, event):
+        super().moveEvent(event)
+        self.update_overlay_positions()
 
-    def mousePressEvent(self, event):
-        if event.button() == Qt.LeftButton:
-            self.drag_position = event.globalPos() - self.frameGeometry().topLeft()
-            event.accept()
-        elif event.button() == Qt.RightButton:
-            self.show_context_menu(event.globalPos())
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self.update_mask()
+        self.update_overlay_positions()
 
-    def mouseMoveEvent(self, event):
-        if event.buttons() == Qt.LeftButton:
-            self.move(event.globalPos() - self.drag_position)
-            event.accept()
+    def update_mask(self):
+        # Create a rounded rectangle mask to cut off transparent corners
+        # This allows clicking through the empty corners
+        path = QPainterPath()
+        # Radius = 50px for smooth corners
+        path.addRoundedRect(0, 0, self.width(), self.height(), 50, 50)
+        
+        region = QRegion(path.toFillPolygon().toPolygon())
+        self.setMask(region)
+
+    def toggle_visibility(self):
+        if self.isVisible():
+            self.hide()
+            self.input_bar.hide()
+            self.chat_bubble.hide()
+        else:
+            self.show()
+            self.activateWindow()
+
+    def set_lock_mode(self, locked):
+        self.hide()
+        if locked:
+            # Enable click-through
+            # Note: Changing flags requires show() to take effect
+            self.setWindowFlags(self.default_flags | Qt.WindowTransparentForInput)
+            self.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+            self.show()
+            self.chat_bubble.set_text("已锁定：鼠标穿透模式开启", animate=True)
+            QTimer.singleShot(3000, self.chat_bubble.hide)
+        else:
+            # Disable click-through
+            self.setWindowFlags(self.default_flags)
+            self.setAttribute(Qt.WA_TransparentForMouseEvents, False)
+            self.show()
+            self.chat_bubble.set_text("已解锁", animate=True)
+            QTimer.singleShot(2000, self.chat_bubble.hide)
+        
+    def update_overlay_positions(self):
+        # UI Doc 4.2 Chat Bubble: Top Right
+        # UI Doc 4.3 Input Bar: Bottom Center, 20px offset
+        
+        # Chat Bubble Position
+        # Default: Top Right relative to pet
+        # If screen space insufficient, move to Left (TODO)
+        bubble_x = self.x() + self.width() - 50
+        bubble_y = self.y() - 50
+        if self.chat_bubble.isVisible():
+             self.chat_bubble.move(bubble_x, bubble_y)
+             
+        # Input Bar Position
+        # Center below pet
+        input_x = self.x() + (self.width() - self.input_bar.width()) // 2
+        input_y = self.y() + self.height() + 20
+        if self.input_bar.isVisible():
+            self.input_bar.move(input_x, input_y)
+
+    def handle_user_input(self, text):
+        if not self.agent:
+            self.chat_bubble.set_text("Agent not initialized")
+            return
             
-    def mouseReleaseEvent(self, event):
-        if event.button() == Qt.LeftButton:
-            self.config.pet.x = self.x()
-            self.config.pet.y = self.y()
-            config_manager.save_config()
+        # Hide Input Bar (it auto hides, but we can force it or leave it)
+        # self.input_bar.hide_animated() 
+        
+        # Start Worker
+        self.worker = ChatWorker(self.agent, text)
+        self.worker.new_message.connect(self.on_agent_response)
+        self.worker.state_changed.connect(self.change_state)
+        self.worker.finished.connect(self.on_agent_finished)
+        self.worker.start()
+        
+        # Clear/Prepare Bubble
+        self.chat_bubble.set_text("...", animate=True)
+        self.update_overlay_positions()
+
+    def on_agent_response(self, chunk):
+        # First chunk replaces "..."
+        if self.chat_bubble.label.text() == "...":
+            self.chat_bubble.set_text(chunk, animate=False)
+        else:
+            self.chat_bubble.append_text(chunk)
+        self.update_overlay_positions()
+
+    def on_agent_finished(self):
+        # State transition is now handled by worker
+        pass
+
+    def stop_chat(self):
+        if hasattr(self, 'worker') and self.worker and self.worker.isRunning():
+            self.worker.terminate()
+            self.worker.wait()
+            self.worker = None
+        self.change_state("Idle")
+
+    def eventFilter(self, source, event):
+        # Handle dragging manually since WebEngine eats events
+        if event.type() == QEvent.MouseButtonPress:
+            if event.button() == Qt.LeftButton:
+                print("[Python] Mouse Press")
+                self.drag_start_pos = event.globalPos()
+                self.drag_position = event.globalPos() - self.frameGeometry().topLeft()
+                self.is_dragging = False
+                return False 
+            elif event.button() == Qt.RightButton:
+                self.show_context_menu(event.globalPos())
+                return True
+        elif event.type() == QEvent.MouseButtonDblClick:
+             # UI Doc 4.3 Input Bar Trigger: Double Click
+             if event.button() == Qt.LeftButton:
+                 self.input_bar.show_animated()
+                 self.update_overlay_positions()
+                 return True
+        elif event.type() == QEvent.MouseMove:
+            if event.buttons() == Qt.LeftButton:
+                # Add threshold to distinguish click from drag
+                if not self.is_dragging:
+                    dist = (event.globalPos() - self.drag_start_pos).manhattanLength()
+                    if dist > 5:
+                        self.is_dragging = True
+                
+                if self.is_dragging:
+                    self.move(event.globalPos() - self.drag_position)
+                    return False # Let webview know mouse moved? Or True to consume?
+                    # If we consume it, Webview might think mouse stopped.
+                    # But if we don't, Webview might handle drag internally.
+                    # Usually for window drag, we don't care if webview sees it.
+        elif event.type() == QEvent.MouseButtonRelease:
+            if event.button() == Qt.LeftButton:
+                self.is_dragging = False
+                self.config.pet.x = self.x()
+                self.config.pet.y = self.y()
+                config_manager.save_config()
+                return False
+                
+        return super().eventFilter(source, event)
+
+    def track_mouse(self):
+        # REQ-P1-002: Visual Following
+        if not self.is_web_ready:
+            return
+
+        global_pos = QCursor.pos()
+        local_pos = self.mapFromGlobal(global_pos)
+        
+        # Send to JS
+        script = f"setMousePos({local_pos.x()}, {local_pos.y()});"
+        if self.webview.page():
+             self.webview.page().runJavaScript(script)
+
+    def change_state(self, state):
+        # REQ-P1-003: State Driven Animation
+        # States: Idle, Listening, Thinking, Speaking
+        if not self.is_web_ready:
+            return
+
+        script = f"setState('{state}');"
+        if self.webview.page():
+            self.webview.page().runJavaScript(script)
+
+    def set_web_ready(self):
+        self.is_web_ready = True
+        
+        # Load Live2D Model
+        # Calculate relative path from index.html (in assets/web) to model file
+        model_path = self.config.pet.model_path
+        if model_path.startswith("assets/"):
+             # Convert "assets/live2d/..." to "../live2d/..."
+             js_model_path = "../" + model_path[7:]
+        else:
+             # Assume it's an absolute path or relative to something else
+             # For now, let's try to handle the common case
+             js_model_path = model_path
+             
+        # Fix Windows backslashes
+        js_model_path = js_model_path.replace("\\", "/")
+        
+        print(f"[Python] Loading model from: {js_model_path}")
+        self.webview.page().runJavaScript(f"loadModel('{js_model_path}');")
 
     def show_context_menu(self, pos):
+        # UI Doc 4.4 Context Menu
         menu = QMenu(self)
         menu.setStyleSheet("""
             QMenu {
                 background-color: white;
-                border: 1px solid #ccc;
+                border: 1px solid #e0e0e0;
+                border-radius: 12px;
+                padding: 5px;
             }
             QMenu::item {
-                padding: 5px 20px;
+                background-color: transparent;
+                padding: 8px 24px;
+                color: #333;
+                border-radius: 6px;
+                font-family: 'Microsoft YaHei';
+                font-size: 13px;
+                height: 20px;
             }
             QMenu::item:selected {
-                background-color: #e0e0e0;
+                background-color: #F5F5F5;
+            }
+            QMenu::separator {
+                height: 1px;
+                background: #f0f0f0;
+                margin: 4px 10px;
             }
         """)
         
-        chat_action = QAction("对话", self)
-        settings_action = QAction("设置", self)
-        quit_action = QAction("退出", self)
+        # Add shadow to menu
+        menu.setWindowFlags(menu.windowFlags() | Qt.FramelessWindowHint | Qt.NoDropShadowWindowHint)
+        menu.setAttribute(Qt.WA_TranslucentBackground)
         
-        chat_action.triggered.connect(self.open_chat)
-        settings_action.triggered.connect(self.emit_open_settings)
+        # Note: Standard QMenu shadow is tricky with rounded corners in QSS.
+        # We rely on OS shadow or QGraphicsEffect if needed, but for now simple QSS.
+        
+        chat_action = QAction("对话", self)
+        chat_action.triggered.connect(self.open_chat_signal.emit)
+        
+        settings_action = QAction("设置", self)
+        settings_action.triggered.connect(self.open_settings_signal.emit)
+        
+        reset_action = QAction("重置位置", self)
+        reset_action.triggered.connect(lambda: self.move(100, 100))
+
+        quit_action = QAction("退出", self)
         quit_action.triggered.connect(QApplication.instance().quit)
         
         menu.addAction(chat_action)
         menu.addAction(settings_action)
+        menu.addAction(reset_action)
         menu.addSeparator()
         menu.addAction(quit_action)
         
         menu.exec_(pos)
-
-    def open_chat(self):
-        self.open_chat_signal.emit()
-
-    def emit_open_settings(self):
-        self.open_settings_signal.emit()
-
+        
     def reload_config(self):
         self.config = config_manager.get_config()
-        self.setWindowOpacity(self.config.pet.opacity)
-        if self.config.pet.always_on_top:
-            self.setWindowFlags(self.windowFlags() | Qt.WindowStaysOnTopHint)
-        else:
-            self.setWindowFlags(self.windowFlags() & ~Qt.WindowStaysOnTopHint)
-        
-        # Scale handling would require resizing the label or pixmap
-        # For simplicity, we just resize the window for now
-        base_size = 200
-        new_size = int(base_size * self.config.pet.scale)
-        self.resize(new_size, new_size)
-        self.update_appearance()
-        self.show() # Re-show to apply flags

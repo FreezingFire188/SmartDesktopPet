@@ -1,4 +1,5 @@
 PyQt5
+PyQtWebEngine
 requests
 ollama
 pydantic

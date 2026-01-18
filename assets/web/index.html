@@ -1,0 +1,35 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Desktop Pet Render</title>
+    <link rel="stylesheet" href="style.css">
+    
+    <!-- PixiJS -->
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/pixi.js/7.3.2/pixi.min.js"></script>
+    
+    <!-- Live2D Cubism 2 Core (Required by pixi-live2d-display for compatibility check) -->
+    <script src="https://cdn.jsdelivr.net/gh/dylanNew/live2d/webgl/Live2D/lib/live2d.min.js"></script>
+    
+    <!-- Live2D Cubism 4 Core -->
+    <script src="https://cubism.live2d.com/sdk-web/cubismcore/live2dcubismcore.min.js"></script>
+    
+    <!-- Pixi Live2D Display -->
+    <script src="https://cdn.jsdelivr.net/npm/pixi-live2d-display/dist/index.min.js"></script>
+
+    <!-- QWebChannel is injected by PyQt or loaded here -->
+    <script src="qrc:///qtwebchannel/qwebchannel.js"></script>
+</head>
+<body>
+    <div id="canvas-container">
+        <canvas id="pet-canvas"></canvas>
+    </div>
+    <script>
+        // Anti-cache loader
+        var script = document.createElement('script');
+        script.src = 'main.js?v=' + new Date().getTime();
+        document.body.appendChild(script);
+    </script>
+</body>
+</html>

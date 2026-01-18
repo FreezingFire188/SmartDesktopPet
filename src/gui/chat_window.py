@@ -1,25 +1,10 @@
 from PyQt5.QtWidgets import (QWidget, QVBoxLayout, QTextEdit, QLineEdit, QPushButton, QHBoxLayout)
 from PyQt5.QtCore import Qt, QThread, pyqtSignal
-
-class Worker(QThread):
-    new_message = pyqtSignal(str)
-    finished = pyqtSignal()
-
-    def __init__(self, agent, user_input):
-        super().__init__()
-        self.agent = agent
-        self.user_input = user_input
-
-    def run(self):
-        try:
-            # We assume agent.chat yields chunks or status updates
-            for chunk in self.agent.chat(self.user_input):
-                self.new_message.emit(chunk)
-        except Exception as e:
-            self.new_message.emit(f"Error: {str(e)}")
-        self.finished.emit()
+from src.core.worker import ChatWorker
 
 class ChatWindow(QWidget):
+    state_changed = pyqtSignal(str)
+
     def __init__(self, agent):
         super().__init__()
         self.agent = agent
