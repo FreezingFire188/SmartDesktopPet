@@ -10,6 +10,7 @@ from src.config import config_manager
 from src.gui.overlay_widgets import ChatBubble, InputBar
 from src.gui.tray_icon import SystemTray
 from src.core.worker import ChatWorker
+from src.core.voice import TTSEngine, ASREngine
 
 class WebBridge(QObject):
     """Bridge for JavaScript to Python communication"""
@@ -41,6 +42,28 @@ class PetWindow(QWidget):
         super().__init__()
         self.config = config_manager.get_config()
         self.agent = agent
+        
+        # 初始化语音引擎
+        self.tts_engine = TTSEngine()
+        self.tts_engine.playback_finished.connect(self.resume_listening)
+        
+        self.asr_engine = ASREngine()
+        self.asr_engine.wake_word_detected.connect(self.on_wake_word)
+        self.asr_engine.listening_started.connect(lambda: self.change_state("Listening"))
+        self.asr_engine.listening_stopped.connect(lambda: self.change_state("Idle"))
+        self.asr_engine.text_recognized.connect(self.handle_voice_input)
+        self.asr_engine.error_occurred.connect(self.on_asr_error)
+        
+        self.has_speech = False
+        
+        # 启动唤醒词检测
+        if self.asr_engine.is_available():
+            self.asr_engine.start_wake_word_detection()
+        else:
+            print("[Voice] ASR Model missing")
+            # 延时提示，确保UI已加载
+            QTimer.singleShot(2000, lambda: self.chat_bubble.set_text("语音功能受限：\n请运行 scripts/download_model.py\n下载 Vosk 中文模型", animate=True))
+        
         self.bridge = WebBridge()
         self.drag_position = QPoint()
         self.drag_start_pos = QPoint()
@@ -66,6 +89,12 @@ class PetWindow(QWidget):
         self.tray = SystemTray(self)
         self.tray.restore_signal.connect(self.toggle_visibility)
         self.tray.lock_signal.connect(self.set_lock_mode)
+
+        # Conversation State Management
+        self.is_in_conversation_mode = False
+        self.conversation_timer = QTimer(self)
+        self.conversation_timer.setSingleShot(True)
+        self.conversation_timer.timeout.connect(self.end_conversation_mode)
 
     def initUI(self):
         # Window Flags
@@ -184,9 +213,18 @@ class PetWindow(QWidget):
             self.input_bar.move(input_x, input_y)
 
     def handle_user_input(self, text):
+        print(f"[Main] Processing user input: {text}")
         if not self.agent:
             self.chat_bubble.set_text("Agent not initialized")
             return
+            
+        # 停止唤醒检测，避免录入自己的声音
+        self.asr_engine.stop_wake_word_detection()
+        self.has_speech = False
+        
+        # Reset conversation timer
+        if self.is_in_conversation_mode:
+            self.conversation_timer.start(30000) # 30s timeout
             
         # Hide Input Bar (it auto hides, but we can force it or leave it)
         # self.input_bar.hide_animated() 
@@ -195,6 +233,7 @@ class PetWindow(QWidget):
         self.worker = ChatWorker(self.agent, text)
         self.worker.new_message.connect(self.on_agent_response)
         self.worker.state_changed.connect(self.change_state)
+        self.worker.speech_ready.connect(self.on_speech_ready)
         self.worker.finished.connect(self.on_agent_finished)
         self.worker.start()
         
@@ -210,9 +249,61 @@ class PetWindow(QWidget):
             self.chat_bubble.append_text(chunk)
         self.update_overlay_positions()
 
+    def on_speech_ready(self, text):
+        self.has_speech = True
+        self.tts_engine.speak(text)
+
     def on_agent_finished(self):
         # State transition is now handled by worker
-        pass
+        if not self.has_speech:
+            self.resume_listening()
+
+    def on_wake_word(self):
+        print("[Voice] Wake word detected")
+        self.chat_bubble.set_text("听着呢...", animate=True)
+        
+        # Enter conversation mode
+        self.is_in_conversation_mode = True
+        self.conversation_timer.start(30000) # 30s timeout
+        
+        # Don't stop detection, just switch mode
+        # self.asr_engine.stop_wake_word_detection() 
+        self.asr_engine.listen_once()
+
+    def end_conversation_mode(self):
+        print("[Voice] Conversation timeout, returning to idle")
+        self.is_in_conversation_mode = False
+        self.asr_engine.cancel_listening()
+        # Optional: visual feedback
+        # self.chat_bubble.set_text("...", animate=True)
+        # QTimer.singleShot(1000, self.chat_bubble.hide)
+        self.change_state("Idle")
+
+    def handle_voice_input(self, text):
+        self.chat_bubble.set_text(f"你说: {text}", animate=True)
+        # 停止唤醒检测，避免录入自己的声音
+        self.asr_engine.stop_wake_word_detection()
+        # 延迟一下以便用户看清
+        QTimer.singleShot(1000, lambda: self.handle_user_input(text))
+
+    def on_asr_error(self, error):
+        self.chat_bubble.set_text(f"听不清: {error}", animate=True)
+        self.change_state("Idle")
+        QTimer.singleShot(2000, self.resume_listening)
+
+    def resume_listening(self):
+        print("[Voice] Resuming wake word detection")
+        self.asr_engine.start_wake_word_detection()
+        
+        # If in conversation mode, immediately start listening for command
+        if self.is_in_conversation_mode:
+            self.asr_engine.listen_once()
+            self.conversation_timer.start(30000) # Reset timer on resume
+        
+    def closeEvent(self, event):
+        self.asr_engine.stop_wake_word_detection()
+        self.tts_engine.stop()
+        super().closeEvent(event)
 
     def stop_chat(self):
         if hasattr(self, 'worker') and self.worker and self.worker.isRunning():

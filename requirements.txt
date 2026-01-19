@@ -5,3 +5,9 @@ ollama
 pydantic
 mcp
 aiohttp
+edge-tts
+SpeechRecognition
+pyaudio
+pygame
+vosk
+tqdm
