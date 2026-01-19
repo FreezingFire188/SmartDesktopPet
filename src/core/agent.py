@@ -1,6 +1,7 @@
 import json
 from typing import List, Dict, Any, Generator
 from src.core.ollama_client import OllamaClient
+from src.core.online_client import OnlineClient
 from src.core.mcp_client import MCPClient
 from src.config import config_manager
 from src.utils.text_filter import ThinkingFilter, StopSequenceFilter, remove_think_tag
@@ -8,29 +9,49 @@ from src.utils.text_filter import ThinkingFilter, StopSequenceFilter, remove_thi
 class Agent:
     def __init__(self):
         self.config = config_manager.get_config()
-        self.ollama = OllamaClient(self.config.ollama.base_url, self.config.ollama.model)
+        self.llm = None
         self.mcp_clients: List[MCPClient] = []
         self.tools_map = {} # tool_name -> (client, tool_def)
-        self.history = [{"role": "system", "content": self.config.ollama.system_prompt}]
+        self.history = []
+        self.stop_words = []
         
         # Initialize
         self.reload()
 
     def reload(self):
-        # Update Ollama client with new config
+        # Update LLM client with new config
         self.config = config_manager.get_config()
-        options = {
-            "temperature": self.config.ollama.temperature,
-            "num_predict": self.config.ollama.num_predict,
-            "top_p": self.config.ollama.top_p,
-            "repeat_penalty": self.config.ollama.repeat_penalty,
-            "stop": self.config.ollama.stop
-        }
-        self.ollama = OllamaClient(
-            self.config.ollama.base_url, 
-            self.config.ollama.model,
-            options=options
-        )
+        
+        if self.config.llm_type == "online":
+            options = {
+                "temperature": self.config.online_llm.temperature,
+                "max_tokens": self.config.online_llm.max_tokens,
+                "top_p": self.config.online_llm.top_p,
+                "stop": self.config.online_llm.stop
+            }
+            self.llm = OnlineClient(
+                self.config.online_llm.base_url,
+                self.config.online_llm.api_key,
+                self.config.online_llm.model,
+                options=options
+            )
+            system_prompt = self.config.online_llm.system_prompt
+            self.stop_words = self.config.online_llm.stop
+        else: # Default to ollama
+            options = {
+                "temperature": self.config.ollama.temperature,
+                "num_predict": self.config.ollama.num_predict,
+                "top_p": self.config.ollama.top_p,
+                "repeat_penalty": self.config.ollama.repeat_penalty,
+                "stop": self.config.ollama.stop
+            }
+            self.llm = OllamaClient(
+                self.config.ollama.base_url, 
+                self.config.ollama.model,
+                options=options
+            )
+            system_prompt = self.config.ollama.system_prompt
+            self.stop_words = self.config.ollama.stop
 
         # Close existing clients
         for client in self.mcp_clients:
@@ -38,7 +59,7 @@ class Agent:
         self.mcp_clients = []
         self.tools_map = {}
         # Reset history but keep system prompt
-        self.history = [{"role": "system", "content": self.config.ollama.system_prompt}]
+        self.history = [{"role": "system", "content": system_prompt}]
         
         # Load clients from config
         for server_conf in self.config.mcp_servers:
@@ -57,10 +78,10 @@ class Agent:
     def chat(self, user_input: str) -> Generator[str, None, None]:
         self.history.append({"role": "user", "content": user_input})
         
-        # Prepare tools for Ollama
-        ollama_tools = []
+        # Prepare tools for LLM
+        llm_tools = []
         for name, (_, tool_def) in self.tools_map.items():
-            ollama_tools.append({
+            llm_tools.append({
                 "type": "function",
                 "function": {
                     "name": tool_def["name"],
@@ -76,10 +97,10 @@ class Agent:
         while current_turn < max_turns:
             current_turn += 1
             
-            # Call Ollama
-            if ollama_tools:
+            # Call LLM
+            if llm_tools:
                 # Use non-stream for logic handling when tools are available
-                response = self.ollama.chat_non_stream(self.history, tools=ollama_tools)
+                response = self.llm.chat_non_stream(self.history, tools=llm_tools)
                 content = response.get("content", "")
                 tool_calls = response.get("tool_calls", [])
                 
@@ -93,6 +114,11 @@ class Agent:
                         func = call.get("function", {})
                         func_name = func.get("name")
                         args = func.get("arguments", {})
+                        if isinstance(args, str):
+                            try:
+                                args = json.loads(args)
+                            except:
+                                pass
                         
                         if func_name in self.tools_map:
                             client, _ = self.tools_map[func_name]
@@ -116,11 +142,13 @@ class Agent:
                             self.history.append({
                                 "role": "tool",
                                 "content": tool_result_text,
+                                "tool_call_id": call.get("id") # OpenAI needs tool_call_id
                             })
                         else:
                             self.history.append({
                                 "role": "tool",
-                                "content": f"Error: Tool {func_name} not found"
+                                "content": f"Error: Tool {func_name} not found",
+                                "tool_call_id": call.get("id")
                             })
                     # Loop back to send tool results to LLM
                     continue
@@ -128,7 +156,7 @@ class Agent:
                     # Final response (text only)
                     content = remove_think_tag(content)
                     # Double check for stop tokens in non-stream response
-                    for stop in self.config.ollama.stop:
+                    for stop in self.stop_words:
                         if stop in content:
                             content = content.split(stop)[0]
                     
@@ -139,9 +167,9 @@ class Agent:
                 # No tools, just stream normal chat
                 full_content = ""
                 think_filter = ThinkingFilter()
-                stop_filter = StopSequenceFilter(self.config.ollama.stop)
+                stop_filter = StopSequenceFilter(self.stop_words)
                 
-                for chunk in self.ollama.chat(self.history):
+                for chunk in self.llm.chat(self.history):
                     filtered_chunk = think_filter.process(chunk)
                     if filtered_chunk:
                         # Pass through stop filter

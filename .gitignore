@@ -9,3 +9,4 @@ venv/
 .vscode/
 config.json
 *.log
+temp_tts.mp3

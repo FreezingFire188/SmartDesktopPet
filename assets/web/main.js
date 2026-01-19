@@ -6,6 +6,9 @@ let app;
 // Current Live2D Model
 let currentModel;
 
+// Motion Configuration
+let motionConfig = (typeof MOTION_CONFIG !== 'undefined') ? MOTION_CONFIG : null;
+
 // State
 let currentState = "Idle";
 let mouseX = 0;
@@ -13,6 +16,14 @@ let mouseY = 0;
 
 // Initialize
 function init() {
+    // Check Config
+    if (motionConfig) {
+        console.log("Motion config loaded from JS file");
+    } else {
+        console.warn("Motion config missing!");
+        motionConfig = { "default_file": "", "motions": [] };
+    }
+
     // Initialize PIXI Application
     app = new PIXI.Application({
         view: document.getElementById('pet-canvas'),
@@ -59,6 +70,17 @@ function init() {
     });
 }
 
+function findMotionsByTag(tag) {
+    if (!motionConfig || !motionConfig.motions) return [];
+    
+    // Filter motions that contain the tag
+    const matches = motionConfig.motions.filter(motion => 
+        motion.tags && motion.tags.includes(tag)
+    );
+    
+    return matches;
+}
+
 async function loadModel(modelPath) {
     console.log("Loading model from:", modelPath);
     
@@ -89,23 +111,39 @@ async function loadModel(modelPath) {
         // Log available motions
         console.log("Motions:", model.internalModel.motionManager.definitions);
         
+        // Initial Login Motion
+        console.log("Triggering Login motion...");
+        setState("Login");
+
         // Setup random idle motion if no specific state
         model.on('hit', (hitAreas) => {
             console.log("Hit Event Triggered:", hitAreas);
             if (backend) backend.log("Hit Event Triggered: " + hitAreas.join(", "));
 
-            if (hitAreas.includes('TouchHead')) {
-                playMotion('TapTouchHead');
-                if (backend) backend.clicked('Head');
-            } else if (hitAreas.includes('TouchSpecial')) {
-                playMotion('TapTouchSpecial');
-                if (backend) backend.clicked('Body');
-            } else if (hitAreas.includes('cat3_frontleg_r')) {
-                playMotion('Tapcat3_frontleg_r');
-                if (backend) backend.clicked('Leg');
+            // Prioritize specific areas
+            // We loop through hitAreas and try to find a matching motion tag
+            let matchingMotions = [];
+            
+            for (const area of hitAreas) {
+                const motions = findMotionsByTag(area);
+                if (motions.length > 0) {
+                    matchingMotions = motions;
+                    if (backend) backend.clicked(area);
+                    break;
+                }
+            }
+
+            if (matchingMotions.length > 0) {
+                // Randomly select one motion from the matches
+                const selected = matchingMotions[Math.floor(Math.random() * matchingMotions.length)];
+                
+                console.log("Mapped hit area to motion file:", selected.file);
+                if (backend) backend.log(`Mapped hit to: ${selected.file} (${selected.description})`);
+                
+                playMotion(selected.file, selected.description);
             } else {
                  // Debug: Log unknown hit area
-                 if (backend) backend.log("Unknown hit area: " + hitAreas.join(", "));
+                 if (backend) backend.log("Unknown hit area (no tag match): " + hitAreas.join(", "));
             }
         });
 
@@ -168,29 +206,51 @@ function setMousePos(x, y) {
     }
 }
 
-function playMotion(motionGroup) {
+function playMotion(motionFile, description = "") {
     if (!currentModel) return;
     
-    console.log("Attempting to play motion:", motionGroup);
-    if (backend) backend.log("Attempting to play motion: " + motionGroup);
+    console.log(`Attempting to play motion: ${motionFile} (${description})`);
+    if (backend) backend.log(`Attempting to play motion: ${motionFile} (${description})`);
     
-    // Check if motion group exists
-    if (!currentModel.internalModel.motionManager.definitions[motionGroup]) {
-        console.warn("Motion group not found in definitions:", motionGroup);
-        if (backend) backend.log("WARNING: Motion group not found: " + motionGroup);
-        // List available motions for debugging
-        const available = Object.keys(currentModel.internalModel.motionManager.definitions);
-        if (backend) backend.log("Available motions: " + available.join(", "));
+    // We need to find which group this file belongs to, or play it directly if supported.
+    // PIXI Live2D Display usually plays by group name and index.
+    // So we need to reverse lookup: File -> Group + Index.
+    
+    let targetGroup = null;
+    let targetIndex = 0;
+    let found = false;
+
+    const definitions = currentModel.internalModel.motionManager.definitions;
+    
+    for (const [group, motions] of Object.entries(definitions)) {
+        if (found) break;
+        motions.forEach((m, index) => {
+             if (m.File === motionFile) {
+                 targetGroup = group;
+                 targetIndex = index;
+                 found = true;
+             }
+        });
+    }
+
+    if (!found) {
+        console.warn("Motion file not found in model definitions:", motionFile);
+        if (backend) backend.log("WARNING: Motion file not found in definitions: " + motionFile);
+        // Fallback?
         return;
     }
 
     try {
-        currentModel.motion(motionGroup);
+        console.log(`Playing motion: Group=${targetGroup}, Index=${targetIndex}`);
+        if (backend) backend.log(`正在播放动作: ${targetGroup} #${targetIndex} (${description})`);
+        
+        currentModel.motion(targetGroup, targetIndex);
+        
         console.log("Motion command sent");
-        if (backend) backend.log("Motion command sent successfully");
+        if (backend) backend.log("动作指令发送成功");
     } catch(e) {
         console.error("Error playing motion:", e);
-        if (backend) backend.log("Error playing motion: " + e.message);
+        if (backend) backend.log("播放动作出错: " + e.message);
     }
 }
 
@@ -199,58 +259,38 @@ function setState(state) {
     currentState = state;
     
     if (currentModel) {
-        // Map state to motion group
-        // 'Idle', 'Listening', 'Thinking', 'Speaking'
+        let motionFile = null;
+        let description = "Default";
         
-        let motionGroup = "Idle";
+        // Use configuration to find motion
+        const motions = findMotionsByTag(state);
         
-        switch(state) {
-            case "Idle":
-                motionGroup = "Idle";
-                break;
-            case "Listening":
-                // Listening action (e.g., perk ears or lean forward)
-                // If not available, use a specific interaction motion
-                motionGroup = "Tapcat3_frontleg_r"; 
-                break;
-            case "Thinking":
-                // Thinking action
-                motionGroup = "TapTouchHead"; 
-                break;
-            case "Speaking":
-                // Speaking action
-                // Note: Lip sync is handled separately via parameters usually, 
-                // but we can also play a generic talk motion.
-                motionGroup = "TapTouchSpecial"; 
-                break;
-            // Emotion Mappings
-            case "Happy":
-            case "[Happy]":
-                motionGroup = "TapTouchHead";
-                break;
-            case "Sad":
-            case "[Sad]":
-                motionGroup = "Idle"; // Or specific if available
-                break;
-            case "Angry":
-            case "[Angry]":
-                motionGroup = "TapTouchSpecial";
-                break;
-            case "Surprised":
-            case "[Surprised]":
-                motionGroup = "Tapcat3_frontleg_r";
-                break;
-            default:
-                // If it's a known motion group, try to use it directly
-                // This allows flexible control from Python
-                if (state.startsWith("Tap") || state.startsWith("Idle")) {
-                    motionGroup = state;
-                } else {
-                    motionGroup = "Idle";
-                }
+        if (motions.length > 0) {
+            // Randomly select one
+            const selected = motions[Math.floor(Math.random() * motions.length)];
+            motionFile = selected.file;
+            description = selected.description;
+        } else {
+            // Fallback to default motion from config if available
+            if (motionConfig && motionConfig.default_file) {
+                motionFile = motionConfig.default_file;
+                description = "Fallback Default";
+            }
         }
-        
-        playMotion(motionGroup);
+
+        if (motionFile) {
+            if (backend) backend.log(`State '${state}' mapped to '${motionFile}' (${description})`);
+            playMotion(motionFile, description);
+            
+            // If it's the login motion, revert to Idle after playback (simple timeout for now)
+            if (state === "Login") {
+                 setTimeout(() => {
+                     if (currentState === "Login") setState("Idle");
+                 }, 4000); // Approximate duration
+            }
+        } else {
+             if (backend) backend.log(`State '${state}' has no mapping and no default.`);
+        }
     }
 }
 
