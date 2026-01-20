@@ -69,12 +69,22 @@ class OnlineLLMConfig(BaseModel):
     top_p: float = 0.9
     stop: List[str] = []
 
+class MemoryConfig(BaseModel):
+    provider: str = "chromadb"
+    persist_directory: str = "./data/chroma"
+
+class PerceptionConfig(BaseModel):
+    enable_ocr: bool = False
+    ocr_interval: int = 300
+
 class AppConfig(BaseModel):
     llm_type: str = "ollama"  # "ollama" or "online"
     ollama: OllamaConfig = Field(default_factory=OllamaConfig)
     online_llm: OnlineLLMConfig = Field(default_factory=OnlineLLMConfig)
     mcp_servers: List[MCPServerConfig] = Field(default_factory=list)
     pet: PetConfig = Field(default_factory=PetConfig)
+    memory: MemoryConfig = Field(default_factory=MemoryConfig)
+    perception: PerceptionConfig = Field(default_factory=PerceptionConfig)
 
 class ConfigManager:
     def __init__(self):

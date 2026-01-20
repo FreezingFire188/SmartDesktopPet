@@ -11,3 +11,5 @@ pyaudio
 pygame
 vosk
 tqdm
+chromadb
+sentence-transformers

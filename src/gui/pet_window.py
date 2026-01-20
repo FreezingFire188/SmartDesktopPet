@@ -405,17 +405,21 @@ class PetWindow(QWidget):
 
     def handle_hit_state(self, is_hit):
         # 如果正在拖拽或者鼠标左键被按下，保持当前状态
-        if self.is_dragging or (QApplication.mouseButtons() & Qt.LeftButton):
-            return
-            
+        
         # 仅在非锁定模式下生效
         if self.is_locked_mode: 
              return
 
+        # 正常情况下，如果正在交互，不改变穿透状态
+        # 但如果是强制重置状态 (None)，则忽略交互检查，优先恢复正确的窗口属性
+        if self.is_transparent_input is not None:
+            if self.is_dragging or (QApplication.mouseButtons() & Qt.LeftButton):
+                return
+
         # 根据 JS 返回的像素命中状态切换穿透属性
         if is_hit:
             # 鼠标在有像素的区域：不穿透，可交互
-            if self.is_transparent_input:
+            if self.is_transparent_input is not False:
                 # 清除穿透属性 (Qt 层面)
                 self.setAttribute(Qt.WA_TransparentForMouseEvents, False)
 
@@ -425,10 +429,14 @@ class PetWindow(QWidget):
                 # 移除 WS_EX_TRANSPARENT
                 win32gui.SetWindowLong(hwnd, win32con.GWL_EXSTYLE, ex_style & ~win32con.WS_EX_TRANSPARENT)
                 
+                # 强制刷新窗口框架，确保样式立即生效
+                win32gui.SetWindowPos(hwnd, 0, 0, 0, 0, 0, 
+                    win32con.SWP_NOMOVE | win32con.SWP_NOSIZE | win32con.SWP_NOZORDER | win32con.SWP_FRAMECHANGED | win32con.SWP_NOACTIVATE)
+                
                 self.is_transparent_input = False
         else:
             # 鼠标在透明区域：穿透，可点击桌面
-            if not self.is_transparent_input:
+            if self.is_transparent_input is not True:
                 # 强制应用穿透属性 (Qt 层面)
                 self.setAttribute(Qt.WA_TransparentForMouseEvents, True)
                 
@@ -437,7 +445,34 @@ class PetWindow(QWidget):
                 ex_style = win32gui.GetWindowLong(hwnd, win32con.GWL_EXSTYLE)
                 win32gui.SetWindowLong(hwnd, win32con.GWL_EXSTYLE, ex_style | win32con.WS_EX_TRANSPARENT | win32con.WS_EX_LAYERED)
                 
+                # 强制刷新窗口框架
+                win32gui.SetWindowPos(hwnd, 0, 0, 0, 0, 0, 
+                    win32con.SWP_NOMOVE | win32con.SWP_NOSIZE | win32con.SWP_NOZORDER | win32con.SWP_FRAMECHANGED | win32con.SWP_NOACTIVATE)
+                
                 self.is_transparent_input = True
+
+    def reset_transparency_state(self):
+        """强制重置穿透状态，用于从设置页返回等场景"""
+        # 延迟一小段时间以等待窗口管理器完成焦点切换
+        QTimer.singleShot(100, self._do_reset_transparency)
+
+    def _do_reset_transparency(self):
+        # 1. 强制先移除穿透属性，确保一定可交互
+        hwnd = self.winId()
+        ex_style = win32gui.GetWindowLong(hwnd, win32con.GWL_EXSTYLE)
+        if ex_style & win32con.WS_EX_TRANSPARENT:
+             win32gui.SetWindowLong(hwnd, win32con.GWL_EXSTYLE, ex_style & ~win32con.WS_EX_TRANSPARENT)
+             win32gui.SetWindowPos(hwnd, 0, 0, 0, 0, 0, 
+                 win32con.SWP_NOMOVE | win32con.SWP_NOSIZE | win32con.SWP_NOZORDER | win32con.SWP_FRAMECHANGED | win32con.SWP_NOACTIVATE)
+
+        # 2. 设置状态为 False (已交互)，如果后续 JS 检测到透明会再次触发 handle_hit_state 修正
+        self.is_transparent_input = False
+        self.is_dragging = False
+        self.activateWindow()
+        
+        # 3. 强制更新一次 WebEngine，防止渲染卡死
+        if hasattr(self, 'webview'):
+            self.webview.update()
 
     def change_state(self, state):
         # REQ-P1-003: State Driven Animation

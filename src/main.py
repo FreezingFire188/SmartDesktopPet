@@ -36,6 +36,9 @@ def main():
     settings.settings_saved.connect(agent.reload)
     settings.settings_saved.connect(pet.reload_config)
     
+    # Reset transparency state when settings window is closed
+    settings.closed.connect(pet.reset_transparency_state)
+    
     pet.show()
     
     # Cleanup on exit
