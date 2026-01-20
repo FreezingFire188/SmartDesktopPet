@@ -1,7 +1,7 @@
 import sys
 import os
 from PyQt5.QtWidgets import QWidget, QVBoxLayout, QMenu, QAction, QApplication
-from PyQt5.QtCore import Qt, QPoint, pyqtSignal, QUrl, QTimer, QObject, pyqtSlot, QEvent
+from PyQt5.QtCore import Qt, QPoint, pyqtSignal, QUrl, QTimer, QObject, pyqtSlot, QEvent, QRect
 from PyQt5.QtGui import QCursor, QMouseEvent, QPainterPath, QRegion, QBitmap, QPainter
 from PyQt5.QtWebEngineWidgets import QWebEngineView, QWebEnginePage, QWebEngineSettings
 from PyQt5.QtWebChannel import QWebChannel
@@ -11,6 +11,9 @@ from src.gui.overlay_widgets import ChatBubble, InputBar
 from src.gui.tray_icon import SystemTray
 from src.core.worker import ChatWorker
 from src.core.voice import TTSEngine, ASREngine
+
+import win32gui
+import win32con
 
 class WebBridge(QObject):
     """Bridge for JavaScript to Python communication"""
@@ -28,6 +31,11 @@ class WebBridge(QObject):
         print(f"[JS Click]: {area}")
         # Here we could trigger specific logic in python if needed
         # e.g. self.parent().handle_click(area)
+
+    @pyqtSlot(bool)
+    def updateHitState(self, is_hit):
+        if self.parent():
+            self.parent().handle_hit_state(is_hit)
 
     @pyqtSlot()
     def on_web_ready(self):
@@ -64,11 +72,11 @@ class PetWindow(QWidget):
             # 延时提示，确保UI已加载
             QTimer.singleShot(2000, lambda: self.chat_bubble.set_text("语音功能受限：\n请运行 scripts/download_model.py\n下载 Vosk 中文模型", animate=True))
         
-        self.bridge = WebBridge()
         self.drag_position = QPoint()
         self.drag_start_pos = QPoint()
         self.is_dragging = False
         self.is_web_ready = False
+        self.bridge = WebBridge(self) # Pass self as parent
         self.bridge.web_ready.connect(self.set_web_ready)
         
         self.initUI()
@@ -84,6 +92,10 @@ class PetWindow(QWidget):
         self.track_timer = QTimer(self)
         self.track_timer.timeout.connect(self.track_mouse)
         self.track_timer.start(50) # 20 FPS
+
+        # 记录当前是否穿透，避免重复设置
+        self.is_transparent_input = False
+        self.is_locked_mode = False
 
         # Initialize System Tray
         self.tray = SystemTray(self)
@@ -110,6 +122,8 @@ class PetWindow(QWidget):
         # WebEngine
         self.webview = QWebEngineView()
         self.webview.page().setBackgroundColor(Qt.transparent)
+        # 必须设置此属性以确保 WebEngine 的透明背景能正确透出
+        self.webview.setAttribute(Qt.WA_TranslucentBackground) 
         
         # Enable local file access for Live2D resources
         settings = self.webview.settings()
@@ -176,12 +190,14 @@ class PetWindow(QWidget):
             self.activateWindow()
 
     def set_lock_mode(self, locked):
+        self.is_locked_mode = locked # 记录锁定状态
         self.hide()
         if locked:
             # Enable click-through
             # Note: Changing flags requires show() to take effect
             self.setWindowFlags(self.default_flags | Qt.WindowTransparentForInput)
             self.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+            self.is_transparent_input = True # Sync state
             self.show()
             self.chat_bubble.set_text("已锁定：鼠标穿透模式开启", animate=True)
             QTimer.singleShot(3000, self.chat_bubble.hide)
@@ -189,27 +205,38 @@ class PetWindow(QWidget):
             # Disable click-through
             self.setWindowFlags(self.default_flags)
             self.setAttribute(Qt.WA_TransparentForMouseEvents, False)
+            self.is_transparent_input = False # Sync state
             self.show()
             self.chat_bubble.set_text("已解锁", animate=True)
             QTimer.singleShot(2000, self.chat_bubble.hide)
         
     def update_overlay_positions(self):
-        # UI Doc 4.2 Chat Bubble: Top Right
-        # UI Doc 4.3 Input Bar: Bottom Center, 20px offset
+        # UI Doc 4.2 Chat Bubble: Optimized for visual center
+        # UI Doc 4.3 Input Bar: Optimized for visual center
+        
+        # Calculate visual center of the pet (assuming centered in window)
+        center_x = self.x() + self.width() // 2
         
         # Chat Bubble Position
-        # Default: Top Right relative to pet
-        # If screen space insufficient, move to Left (TODO)
-        bubble_x = self.x() + self.width() - 50
-        bubble_y = self.y() - 50
+        # Place bubble near the head (top center-ish)
+        # Existing bubble has arrow on the left bottom (offset 30px)
+        # So we align the arrow with the character's head
         if self.chat_bubble.isVisible():
-             self.chat_bubble.move(bubble_x, bubble_y)
+            # Align arrow (at x=30) with center_x
+            bubble_x = center_x + 20 
+            # Place vertically near the top quarter of the window
+            bubble_y = self.y() + 60
+            self.chat_bubble.move(bubble_x, bubble_y)
+            # Ensure bubble is on top of the pet window
+            self.chat_bubble.raise_()
              
         # Input Bar Position
-        # Center below pet
-        input_x = self.x() + (self.width() - self.input_bar.width()) // 2
-        input_y = self.y() + self.height() + 20
+        # Move closer to the model, overlapping the bottom area slightly
+        # Instead of being outside the window, float it near the bottom feet area
         if self.input_bar.isVisible():
+            input_x = self.x() + (self.width() - self.input_bar.width()) // 2
+            # 80px from bottom edge, putting it nicely inside the window area
+            input_y = self.y() + self.height() - 80
             self.input_bar.move(input_x, input_y)
 
     def handle_user_input(self, text):
@@ -295,6 +322,11 @@ class PetWindow(QWidget):
         print("[Voice] Resuming wake word detection")
         self.asr_engine.start_wake_word_detection()
         
+        # 语音播放完毕，延迟关闭气泡
+        # 给用户一点时间看完文字
+        if self.chat_bubble.isVisible():
+            QTimer.singleShot(3000, self.chat_bubble.hide)
+
         # If in conversation mode, immediately start listening for command
         if self.is_in_conversation_mode:
             self.asr_engine.listen_once()
@@ -316,7 +348,6 @@ class PetWindow(QWidget):
         # Handle dragging manually since WebEngine eats events
         if event.type() == QEvent.MouseButtonPress:
             if event.button() == Qt.LeftButton:
-                print("[Python] Mouse Press")
                 self.drag_start_pos = event.globalPos()
                 self.drag_position = event.globalPos() - self.frameGeometry().topLeft()
                 self.is_dragging = False
@@ -355,17 +386,58 @@ class PetWindow(QWidget):
         return super().eventFilter(source, event)
 
     def track_mouse(self):
-        # REQ-P1-002: Visual Following
+        # REQ-P1-002: Visual Following & Dynamic Passthrough
         if not self.is_web_ready:
             return
 
         global_pos = QCursor.pos()
         local_pos = self.mapFromGlobal(global_pos)
-        
-        # Send to JS
-        script = f"setMousePos({local_pos.x()}, {local_pos.y()});"
+
+        # 始终发送坐标给 JS，用于视线追踪和像素检测
+        # JS 会回调 handle_hit_state
+        # 注意：这里需要考虑 DPI 缩放，QCursor.pos 是物理像素还是逻辑像素？
+        # mapFromGlobal 转换后是逻辑像素（在启用了 High DPI Scaling 的情况下）
+        # JS 端 window.innerWidth 也是逻辑像素
+        # 所以坐标系应该是匹配的
+        script = f"setMousePos({local_pos.x()}, {local_pos.y()}); checkPixelAlpha({local_pos.x()}, {local_pos.y()});"
         if self.webview.page():
              self.webview.page().runJavaScript(script)
+
+    def handle_hit_state(self, is_hit):
+        # 如果正在拖拽或者鼠标左键被按下，保持当前状态
+        if self.is_dragging or (QApplication.mouseButtons() & Qt.LeftButton):
+            return
+            
+        # 仅在非锁定模式下生效
+        if self.is_locked_mode: 
+             return
+
+        # 根据 JS 返回的像素命中状态切换穿透属性
+        if is_hit:
+            # 鼠标在有像素的区域：不穿透，可交互
+            if self.is_transparent_input:
+                # 清除穿透属性 (Qt 层面)
+                self.setAttribute(Qt.WA_TransparentForMouseEvents, False)
+
+                # Windows API 层面清除穿透
+                hwnd = self.winId()
+                ex_style = win32gui.GetWindowLong(hwnd, win32con.GWL_EXSTYLE)
+                # 移除 WS_EX_TRANSPARENT
+                win32gui.SetWindowLong(hwnd, win32con.GWL_EXSTYLE, ex_style & ~win32con.WS_EX_TRANSPARENT)
+                
+                self.is_transparent_input = False
+        else:
+            # 鼠标在透明区域：穿透，可点击桌面
+            if not self.is_transparent_input:
+                # 强制应用穿透属性 (Qt 层面)
+                self.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+                
+                # Windows API 层面强制穿透 (最可靠)
+                hwnd = self.winId()
+                ex_style = win32gui.GetWindowLong(hwnd, win32con.GWL_EXSTYLE)
+                win32gui.SetWindowLong(hwnd, win32con.GWL_EXSTYLE, ex_style | win32con.WS_EX_TRANSPARENT | win32con.WS_EX_LAYERED)
+                
+                self.is_transparent_input = True
 
     def change_state(self, state):
         # REQ-P1-003: State Driven Animation

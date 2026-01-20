@@ -30,7 +30,9 @@ function init() {
         autoStart: true,
         backgroundAlpha: 0, // Transparent background
         resizeTo: window,
-        antialias: true
+        antialias: true,
+        backgroundColor: 0x000000, // Ensure base color is 0 for correct alpha blending
+        preserveDrawingBuffer: true // CRITICAL: Allow readPixels to work reliably
     });
 
     // Handle resizing
@@ -57,17 +59,17 @@ function init() {
     }
 
     // DEBUG: Global click listener
-    window.addEventListener('click', (e) => {
-        console.log(`[JS Debug] Global click at ${e.clientX}, ${e.clientY}`);
-        if (backend) backend.log(`Global click at ${e.clientX}, ${e.clientY}`);
-    });
+    // window.addEventListener('click', (e) => {
+    //    console.log(`[JS Debug] Global click at ${e.clientX}, ${e.clientY}`);
+    //    if (backend) backend.log(`Global click at ${e.clientX}, ${e.clientY}`);
+    // });
     
     // DEBUG: Canvas click listener
-    const canvas = document.getElementById('pet-canvas');
-    canvas.addEventListener('click', (e) => {
-         console.log("[JS Debug] Canvas clicked");
-         if (backend) backend.log("Canvas clicked");
-    });
+    // const canvas = document.getElementById('pet-canvas');
+    // canvas.addEventListener('click', (e) => {
+    //     console.log("[JS Debug] Canvas clicked");
+    //     if (backend) backend.log("Canvas clicked");
+    // });
 }
 
 function findMotionsByTag(tag) {
@@ -117,8 +119,8 @@ async function loadModel(modelPath) {
 
         // Setup random idle motion if no specific state
         model.on('hit', (hitAreas) => {
-            console.log("Hit Event Triggered:", hitAreas);
-            if (backend) backend.log("Hit Event Triggered: " + hitAreas.join(", "));
+            // console.log("Hit Event Triggered:", hitAreas);
+            // if (backend) backend.log("Hit Event Triggered: " + hitAreas.join(", "));
 
             // Prioritize specific areas
             // We loop through hitAreas and try to find a matching motion tag
@@ -137,13 +139,13 @@ async function loadModel(modelPath) {
                 // Randomly select one motion from the matches
                 const selected = matchingMotions[Math.floor(Math.random() * matchingMotions.length)];
                 
-                console.log("Mapped hit area to motion file:", selected.file);
-                if (backend) backend.log(`Mapped hit to: ${selected.file} (${selected.description})`);
+                // console.log("Mapped hit area to motion file:", selected.file);
+                // if (backend) backend.log(`Mapped hit to: ${selected.file} (${selected.description})`);
                 
                 playMotion(selected.file, selected.description);
             } else {
                  // Debug: Log unknown hit area
-                 if (backend) backend.log("Unknown hit area (no tag match): " + hitAreas.join(", "));
+                 // if (backend) backend.log("Unknown hit area (no tag match): " + hitAreas.join(", "));
             }
         });
 
@@ -193,6 +195,47 @@ function updateModelLayout() {
 // Exposed API to Python
 // ==========================================
 
+function checkPixelAlpha(x, y) {
+    if (!app || !app.renderer) return;
+
+    const gl = app.renderer.gl;
+    const pixel = new Uint8Array(4);
+    
+    // Handle DPI/Resolution
+    const resolution = app.renderer.resolution;
+    const renderX = x * resolution;
+    const renderY_raw = y * resolution;
+    // WebGL (0,0) is bottom-left, window (0,0) is top-left
+    const renderY = (app.renderer.height - renderY_raw); 
+    
+    // DEBUG: Force check log
+    // console.log(`Raw: ${x},${y} -> Render: ${renderX},${renderY} (Canvas: ${app.renderer.width}x${app.renderer.height})`);
+
+    // Ensure coordinates are within the viewport
+    if (renderX < 0 || renderX >= app.renderer.width || renderY < 0 || renderY >= app.renderer.height) {
+        if (backend) backend.updateHitState(false);
+        return;
+    }
+
+    // Try-catch for readPixels just in case context is lost
+    try {
+        // Option B: Use Live2D HitTest if available (More robust)
+        // But readPixels is generic. Let's stick to readPixels but debug it.
+        
+        // 确保 WebGL 上下文就绪
+        if (gl.checkFramebufferStatus(gl.FRAMEBUFFER) === gl.FRAMEBUFFER_COMPLETE) {
+            gl.readPixels(renderX, renderY, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, pixel);
+            const alpha = pixel[3];
+            const isHit = alpha > 0;
+            
+            // Only update if state changed to reduce traffic, BUT Python side handles dedup too.
+            if (backend) backend.updateHitState(isHit);
+        }
+    } catch (e) {
+        console.error("readPixels failed:", e);
+    }
+}
+
 function setMousePos(x, y) {
     mouseX = x;
     mouseY = y;
@@ -209,8 +252,8 @@ function setMousePos(x, y) {
 function playMotion(motionFile, description = "") {
     if (!currentModel) return;
     
-    console.log(`Attempting to play motion: ${motionFile} (${description})`);
-    if (backend) backend.log(`Attempting to play motion: ${motionFile} (${description})`);
+    // console.log(`Attempting to play motion: ${motionFile} (${description})`);
+    // if (backend) backend.log(`Attempting to play motion: ${motionFile} (${description})`);
     
     // We need to find which group this file belongs to, or play it directly if supported.
     // PIXI Live2D Display usually plays by group name and index.
@@ -241,13 +284,13 @@ function playMotion(motionFile, description = "") {
     }
 
     try {
-        console.log(`Playing motion: Group=${targetGroup}, Index=${targetIndex}`);
-        if (backend) backend.log(`正在播放动作: ${targetGroup} #${targetIndex} (${description})`);
+        // console.log(`Playing motion: Group=${targetGroup}, Index=${targetIndex}`);
+        // if (backend) backend.log(`正在播放动作: ${targetGroup} #${targetIndex} (${description})`);
         
         currentModel.motion(targetGroup, targetIndex);
         
-        console.log("Motion command sent");
-        if (backend) backend.log("动作指令发送成功");
+        // console.log("Motion command sent");
+        // if (backend) backend.log("动作指令发送成功");
     } catch(e) {
         console.error("Error playing motion:", e);
         if (backend) backend.log("播放动作出错: " + e.message);
@@ -255,7 +298,7 @@ function playMotion(motionFile, description = "") {
 }
 
 function setState(state) {
-    console.log("State set to:", state);
+    // console.log("State set to:", state);
     currentState = state;
     
     if (currentModel) {
@@ -279,7 +322,7 @@ function setState(state) {
         }
 
         if (motionFile) {
-            if (backend) backend.log(`State '${state}' mapped to '${motionFile}' (${description})`);
+            // if (backend) backend.log(`State '${state}' mapped to '${motionFile}' (${description})`);
             playMotion(motionFile, description);
             
             // If it's the login motion, revert to Idle after playback (simple timeout for now)
@@ -289,7 +332,7 @@ function setState(state) {
                  }, 4000); // Approximate duration
             }
         } else {
-             if (backend) backend.log(`State '${state}' has no mapping and no default.`);
+             // if (backend) backend.log(`State '${state}' has no mapping and no default.`);
         }
     }
 }
