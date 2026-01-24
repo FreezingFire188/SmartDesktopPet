@@ -11,4 +11,5 @@ config.json
 *.log
 temp_tts.mp3
 data/
+assets/models/
 pet_state.json
