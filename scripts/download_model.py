@@ -6,10 +6,20 @@ import time
 from tqdm import tqdm
 
 # 配置
-MODEL_URL = "https://alphacephei.com/vosk/models/vosk-model-small-cn-0.22.zip"
+MODELS = {
+    "small": {
+        "url": "https://alphacephei.com/vosk/models/vosk-model-small-cn-0.22.zip",
+        "name": "vosk-model-small-cn-0.22",
+        "desc": "轻量版 (40MB, 速度快，精度一般)"
+    },
+    "large": {
+        "url": "https://alphacephei.com/vosk/models/vosk-model-cn-0.22.zip",
+        "name": "vosk-model-cn-0.22",
+        "desc": "完整版 (1.3GB, 精度高，资源占用大)"
+    }
+}
+
 MODEL_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "assets", "models")
-MODEL_NAME = "vosk-model-small-cn-0.22"
-MODEL_PATH = os.path.join(MODEL_DIR, MODEL_NAME)
 
 def clean_zip_files():
     """清理目录下所有的 zip 文件"""
@@ -69,25 +79,54 @@ def download_file_with_retry(url, filename, max_retries=3):
                 return False
 
 def main():
+    print("=== Vosk 中文语音模型下载工具 ===")
+    print("请选择要下载的模型版本:")
+    print("1. [推荐] 轻量版 (Small) - 适合大多数低配置电脑，下载快")
+    print("2. [高级] 完整版 (Large) - 识别更精准，但需下载 1.3GB 数据")
+    
+    choice = input("请输入选项 (1/2) [默认为1]: ").strip()
+    
+    if choice == "2":
+        model_key = "large"
+    else:
+        model_key = "small"
+        
+    model_info = MODELS[model_key]
+    model_name = model_info["name"]
+    model_url = model_info["url"]
+    model_path = os.path.join(MODEL_DIR, model_name)
+
     if not os.path.exists(MODEL_DIR):
         os.makedirs(MODEL_DIR)
 
     # 检查是否已成功解压
-    if os.path.exists(MODEL_PATH) and os.path.isdir(MODEL_PATH):
+    if os.path.exists(model_path) and os.path.isdir(model_path):
         # 简单验证一下里面有没有文件
-        if len(os.listdir(MODEL_PATH)) > 0:
-            print(f"模型目录已存在且有效: {MODEL_PATH}")
-            return
-        else:
-            print("模型目录存在但为空，准备重新下载...")
+        if len(os.listdir(model_path)) > 0:
+            print(f"模型目录已存在且有效: {model_path}")
+            
+            # 询问是否重新下载
+            re_download = input("是否删除现有模型并重新下载? (y/n) [n]: ").strip().lower()
+            if re_download != 'y':
+                return
+            
+            # 删除旧目录 (简单实现，建议手动删除，防止权限问题)
+            import shutil
+            try:
+                shutil.rmtree(model_path)
+                print("已删除旧模型")
+            except Exception as e:
+                print(f"删除失败: {e}")
+                return
 
     # 清理旧的 zip
     clean_zip_files()
     
-    zip_path = os.path.join(MODEL_DIR, f"{MODEL_NAME}.zip")
+    zip_path = os.path.join(MODEL_DIR, f"{model_name}.zip")
     
+    print(f"\n正在下载: {model_info['desc']}")
     # 下载
-    if not download_file_with_retry(MODEL_URL, zip_path):
+    if not download_file_with_retry(model_url, zip_path):
         print("错误: 无法下载模型文件。请检查网络连接。")
         return
 
@@ -103,7 +142,7 @@ def main():
         except:
             pass
         
-        print(f"模型准备就绪: {MODEL_PATH}")
+        print(f"模型准备就绪: {model_path}")
         
     except zipfile.BadZipFile:
         print("解压失败: 文件校验未通过 (Bad Zip)。")

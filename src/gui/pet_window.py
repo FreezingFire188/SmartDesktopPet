@@ -3,7 +3,7 @@ import os
 import time
 import random
 from PyQt5.QtWidgets import QWidget, QVBoxLayout, QMenu, QAction, QApplication
-from PyQt5.QtCore import Qt, QPoint, pyqtSignal, QUrl, QTimer, QObject, pyqtSlot, QEvent, QRect
+from PyQt5.QtCore import Qt, QPoint, pyqtSignal, QUrl, QTimer, QObject, pyqtSlot, QEvent, QRect, QThread
 from PyQt5.QtGui import QCursor, QMouseEvent, QPainterPath, QRegion, QBitmap, QPainter
 from PyQt5.QtWebEngineWidgets import QWebEngineView, QWebEnginePage, QWebEngineSettings
 from PyQt5.QtWebChannel import QWebChannel
@@ -44,6 +44,25 @@ class WebBridge(QObject):
         print("[Bridge] Web content ready")
         self.web_ready.emit()
 
+class ASRCorrectionWorker(QThread):
+    finished = pyqtSignal(str)
+
+    def __init__(self, agent, text):
+        super().__init__()
+        self.agent = agent
+        self.text = text
+
+    def run(self):
+        try:
+            if self.agent:
+                corrected = self.agent.correct_asr(self.text)
+                self.finished.emit(corrected)
+            else:
+                self.finished.emit(self.text)
+        except Exception as e:
+            print(f"[ASRWorker] Error: {e}")
+            self.finished.emit(self.text)
+
 class PetWindow(QWidget):
     open_settings_signal = pyqtSignal()
     open_chat_signal = pyqtSignal()
@@ -65,6 +84,10 @@ class PetWindow(QWidget):
         self.asr_engine.error_occurred.connect(self.on_asr_error)
         
         self.has_speech = False
+        self.asr_buffer = []
+        self.asr_buffer_timer = QTimer(self)
+        self.asr_buffer_timer.setSingleShot(True)
+        self.asr_buffer_timer.timeout.connect(self.process_buffered_asr)
         
         # 启动唤醒词检测
         if self.asr_engine.is_available():
@@ -244,17 +267,13 @@ class PetWindow(QWidget):
         
         # Show a tray message
         if self.tray.isVisible():
-            self.tray.showMessage("智能桌宠", "正在整理今天的记忆，请稍候...", QSystemTrayIcon.Information, 3000)
+            self.tray.showMessage("智能桌宠", "正在整理今天的记忆，请稍候...", 1, 3000)
         
         # Process events to ensure UI updates happen
         QApplication.processEvents()
         
-        if self.agent:
-            try:
-                # 阻塞式调用，确保在退出前完成
-                self.agent.summarize_and_save_memories()
-            except Exception as e:
-                print(f"Error saving memories: {e}")
+        # Cleanup logic is now handled in main.py via aboutToQuit signal
+        # to avoid duplication and ensure it runs on any exit path.
         
         QApplication.instance().quit()
 
@@ -386,11 +405,56 @@ class PetWindow(QWidget):
         self.change_state("Idle")
 
     def handle_voice_input(self, text):
-        self.chat_bubble.set_text(f"你说: {text}", animate=True)
         # 停止唤醒检测，避免录入自己的声音
         self.asr_engine.stop_wake_word_detection()
-        # 延迟一下以便用户看清
-        QTimer.singleShot(1000, lambda: self.handle_user_input(text))
+        
+        # 缓冲机制：将短时间内连续识别的文本拼接
+        self.asr_buffer.append(text)
+        current_text = "".join(self.asr_buffer)
+        
+        # 实时更新气泡，给用户反馈
+        self.chat_bubble.set_text(f"你说: {current_text}...", animate=True)
+        
+        # 重置定时器，等待更多输入或超时处理
+        # 800ms 阈值：如果800ms内没有新输入，则认为说话结束
+        self.asr_buffer_timer.start(800)
+
+    def process_buffered_asr(self):
+        """
+        定时器触发：处理缓冲区的语音文本
+        1. 拼接文本
+        2. 调用 LLM 进行纠错 (ASR Correction)
+        """
+        if not self.asr_buffer:
+            return
+            
+        full_text = "".join(self.asr_buffer)
+        self.asr_buffer = [] # 清空缓冲区
+        
+        print(f"[Voice] Processing buffered text: {full_text}")
+        
+        # Check config for ASR correction
+        if config_manager.get_config().voice.enable_asr_correction:
+            self.chat_bubble.set_text(f"你说: {full_text}\n(正在确认...)", animate=True)
+            # 启动后台线程进行纠错，避免卡顿 UI
+            self.asr_worker = ASRCorrectionWorker(self.agent, full_text)
+            self.asr_worker.finished.connect(self.on_asr_corrected)
+            self.asr_worker.start()
+        else:
+            # Skip correction
+            self.on_asr_corrected(full_text)
+
+    def on_asr_corrected(self, text):
+        """
+        ASR 纠错完成
+        """
+        print(f"[Voice] Corrected text: {text}")
+        
+        # 如果纠错前后文本有变化，可以高亮显示（可选）
+        self.chat_bubble.set_text(f"你说: {text}", animate=True)
+        
+        # 延迟一下以便用户看清最终结果，然后交给 Agent 处理
+        QTimer.singleShot(600, lambda: self.handle_user_input(text))
 
     def on_asr_error(self, error):
         self.chat_bubble.set_text(f"听不清: {error}", animate=True)

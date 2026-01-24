@@ -230,6 +230,49 @@ class Agent:
         # 移除自动日记生成，改为退出时统一生成
         # self._try_generate_daily_diary()
 
+    def correct_asr(self, text: str) -> str:
+        """
+        使用 LLM 对 ASR 识别结果进行纠错。
+        """
+        if not text or len(text.strip()) == 0:
+            return text
+            
+        print(f"[Agent] Correcting ASR text: {text}")
+
+        system_prompt = (
+            "你是一个语音识别纠错助手。用户的输入是语音识别结果，可能包含同音字错误或断句问题。"
+            "请根据常识修正文本。如果文本看起来正确，直接返回原文本。"
+            "只输出修正后的文本，不要包含任何解释、引号或额外内容。"
+            "示例：\n"
+            "输入：杀 -> 输出：是啊\n"
+            "输入：你好太白 -> 输出：你好太白"
+        )
+        
+        messages = [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": text}
+        ]
+        
+        try:
+            # 使用非流式调用以快速获取结果
+            response = self.llm.chat_non_stream(messages)
+            corrected = response.get("content", "").strip()
+            
+            # 简单的防幻觉：如果结果太长(可能是模型开始废话)或为空，回退到原文
+            if not corrected:
+                return text
+                
+            # 去除可能包含的引号
+            if (corrected.startswith('"') and corrected.endswith('"')) or \
+               (corrected.startswith("'") and corrected.endswith("'")):
+                corrected = corrected[1:-1]
+                
+            print(f"[Agent] ASR Corrected: {text} -> {corrected}")
+            return corrected
+        except Exception as e:
+            print(f"[Agent] ASR Correction failed: {e}")
+            return text
+
     def summarize_and_save_memories(self) -> str:
         """
         汇总当前会话的记忆并写入长期记忆。

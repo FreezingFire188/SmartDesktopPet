@@ -135,12 +135,19 @@ class ASREngine(QObject):
 
         models_dir = os.path.join(rel_base, "assets", "models")
         
-        # Check specific model name first
-        target_model = os.path.join(models_dir, "vosk-model-small-cn-0.22")
-        if os.path.exists(target_model):
-            return target_model
+        # Priority 1: Large Model (High Accuracy)
+        large_model = os.path.join(models_dir, "vosk-model-cn-0.22")
+        if os.path.exists(large_model):
+            print(f"[Voice] Loaded Large Model: {large_model}")
+            return large_model
+
+        # Priority 2: Small Model (Lightweight)
+        small_model = os.path.join(models_dir, "vosk-model-small-cn-0.22")
+        if os.path.exists(small_model):
+            print(f"[Voice] Loaded Small Model: {small_model}")
+            return small_model
             
-        # Check if any directory exists in models
+        # Priority 3: Any other model
         if os.path.exists(models_dir):
             for item in os.listdir(models_dir):
                 full_path = os.path.join(models_dir, item)

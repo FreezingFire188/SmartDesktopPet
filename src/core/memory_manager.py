@@ -50,7 +50,7 @@ class MemoryManager:
             print("尝试使用 HF 镜像已在代码中配置 (HF_ENDPOINT=https://hf-mirror.com)")
             return None
 
-    def add_memory(self, text: str, memory_type: str, subject: str) -> str:
+    def add_memory(self, text: str, memory_type: str, subject: str, importance: int = 1) -> str:
         mem_id = str(uuid.uuid4())
         now = time.time()
         self.collection.add(
@@ -61,6 +61,8 @@ class MemoryManager:
                 "subject": subject,
                 "created_at": now,
                 "last_accessed": now,
+                "access_count": 1,
+                "importance": importance,
             }],
         )
         return mem_id
@@ -92,6 +94,103 @@ class MemoryManager:
         self.collection.delete(where=where_clauses)
         return -1 # 表示未知数量
 
+    def retrieve_relevant_memories(
+        self,
+        query_text: str,
+        limit: int = 5,
+        subject: Optional[str] = None,
+        memory_type: Optional[str] = None
+    ) -> List[Dict[str, object]]:
+        """
+        混合检索：相似度 + 时间衰减 + 重要性 + 访问频率
+        Score = Similarity * (1 + Importance/10) * RecencyFactor * FrequencyFactor
+        """
+        # 1. 扩大召回范围 (Retrieve top N candidates)
+        candidate_limit = limit * 4
+        where = self._build_where_clause(subject, memory_type, None, None)
+        
+        try:
+            results = self.collection.query(
+                query_texts=[query_text],
+                n_results=candidate_limit,
+                where=where,
+                include=["documents", "metadatas", "distances"],
+            )
+        except Exception as e:
+            print(f"Memory query failed: {e}")
+            return []
+
+        ids = results.get("ids", [[]])[0]
+        docs = results.get("documents", [[]])[0]
+        metas = results.get("metadatas", [[]])[0]
+        dists = results.get("distances", [[]])[0]
+
+        if not ids:
+            return []
+
+        scored_memories = []
+        now = time.time()
+
+        for mem_id, doc, meta, dist in zip(ids, docs, metas, dists):
+            # Similarity (assuming L2 distance, smaller is better)
+            # Convert to similarity score roughly 0-1
+            # For L2, sim = 1 / (1 + dist)
+            similarity = 1 / (1 + dist)
+            
+            # Metadata factors
+            created_at = meta.get("created_at", now)
+            last_accessed = meta.get("last_accessed", created_at)
+            access_count = meta.get("access_count", 1)
+            importance = meta.get("importance", 1)
+
+            # 1. Recency Decay (Ebbinghaus-like)
+            # 刚发生的事记得清楚，很久以前的容易忘
+            # Days elapsed
+            days_elapsed = (now - created_at) / 86400.0
+            recency_score = 1 / (1 + 0.1 * days_elapsed) # 较平缓的衰减
+
+            # 2. Importance Boost
+            # 重要性 1-5，线性加成
+            importance_score = 1 + (importance * 0.2)
+
+            # 3. Frequency Boost (Reinforcement)
+            # 访问次数多，记忆越牢固
+            freq_score = 1 + (access_count * 0.05)  # 每次访问增加 5% 权重，上限控制一下?
+            if freq_score > 2.0: freq_score = 2.0
+
+            # Final Score
+            final_score = similarity * recency_score * importance_score * freq_score
+            
+            scored_memories.append({
+                "id": mem_id,
+                "content": doc,
+                "score": final_score,
+                "meta": meta
+            })
+
+        # Sort by final score
+        scored_memories.sort(key=lambda x: x["score"], reverse=True)
+        
+        # Select top K
+        top_memories = scored_memories[:limit]
+        
+        # Reinforce memories (Update access stats)
+        # 只有真正被选中的记忆才会被强化
+        for mem in top_memories:
+            new_count = mem["meta"].get("access_count", 0) + 1
+            new_meta = mem["meta"].copy()
+            new_meta["last_accessed"] = now
+            new_meta["access_count"] = new_count
+            self.collection.update(ids=[mem["id"]], metadatas=[new_meta])
+
+        return [{
+            "id": m["id"],
+            "content": m["content"],
+            "type": m["meta"].get("type", ""),
+            "subject": m["meta"].get("subject", ""),
+            "score": m["score"]
+        } for m in top_memories]
+
     def query(
         self,
         query_text: str,
@@ -101,6 +200,13 @@ class MemoryManager:
         start_time: Optional[float] = None,
         end_time: Optional[float] = None
     ) -> List[Dict[str, object]]:
+        # 如果有时间限制，回退到普通查询，或者在 retrieve_relevant_memories 里加 filter
+        # 为简单起见，这里直接调用 retrieve_relevant_memories 并忽略时间 filter (或者需要在那里加上)
+        # 鉴于 build_context 主要是用 query，我们直接替换逻辑
+        if start_time is None and end_time is None:
+            return self.retrieve_relevant_memories(query_text, limit, subject, memory_type)
+        
+        # Legacy query for strict time filtering
         where = self._build_where_clause(subject, memory_type, start_time, end_time)
         result = self.collection.query(
             query_texts=[query_text],
@@ -110,17 +216,19 @@ class MemoryManager:
         )
         ids = result.get("ids", [[]])[0]
         documents = result.get("documents", [[]])[0]
-        metadatas = result.get("metadatas", [[]])[0]
+        metas = result.get("metadatas", [[]])[0]
         entries = []
         now = time.time()
-        for mem_id, doc, meta in zip(ids, documents, metadatas):
+        for mem_id, doc, meta in zip(ids, documents, metas):
             entries.append({
                 "id": mem_id,
                 "type": meta.get("type", ""),
                 "subject": meta.get("subject", ""),
                 "content": doc,
             })
+            # Also reinforce here? Yes.
             meta["last_accessed"] = now
+            meta["access_count"] = meta.get("access_count", 0) + 1
             self.collection.update(ids=[mem_id], metadatas=[meta])
         return entries
 
@@ -177,23 +285,41 @@ class MemoryManager:
         return {"$and": conditions}
 
     def build_context(self, user_input: str, mood_description: str, mood_reason: str) -> str:
-        user_memories = self.query(user_input, limit=3, subject="user")
-        self_memories = self.query(user_input, limit=3, subject="self")
-        user_text = "\n".join([m["content"] for m in user_memories])
-        self_text = "\n".join([m["content"] for m in self_memories])
+        # 使用新的检索机制
+        # 检索与当前输入最相关的过往记忆
+        relevant_memories = self.retrieve_relevant_memories(user_input, limit=5)
+        
+        mem_text = "\n".join([f"- {m['content']}" for m in relevant_memories])
+        
         return (
             f"[Self State] 心情:{mood_description} 因为:{mood_reason}\n"
-            f"[User History]\n{user_text}\n"
-            f"[Self Experience]\n{self_text}\n"
+            f"[Relevant Memories]\n{mem_text}\n"
         )
 
     def record_interaction(self, user_input: str, assistant_response: str) -> None:
-        user_memories = self.extract_user_memories(user_input)
-        for mem in user_memories:
-            self.add_memory(mem["content"], mem["type"], "user")
-        self_memories = self.extract_self_memories(assistant_response)
-        for mem in self_memories:
-            self.add_memory(mem["content"], mem["type"], "self")
+        """
+        全量记录对话 (Episodic Memory)
+        不再使用正则提取碎片，而是存储完整的对话轮次。
+        """
+        # 1. 构造情境记忆
+        content = f"User: {user_input}\nAssistant: {assistant_response}"
+        
+        # 2. 简单启发式判定重要性 (TODO: 未来可接入 LLM Reflection)
+        importance = 1
+        if len(user_input) > 50 or "记住" in user_input or "重要" in user_input:
+            importance = 3
+        if "名字" in user_input or "喜欢" in user_input or "讨厌" in user_input:
+            importance = 4
+            
+        # 3. 存储
+        # subject 标记为 interaction，涵盖双方
+        self.add_memory(content, "episode", "interaction", importance=importance)
+        
+        # 兼容旧逻辑：如果显式要求“记住”，额外存一条 Fact
+        if "记住" in user_input:
+             clean_s = user_input.replace("记住", "").strip()
+             if clean_s:
+                self.add_memory(clean_s, "explicit", "user", importance=5)
 
     def build_daily_diary(self, start_ts: float, end_ts: float) -> str:
         entries = self.list_memories(limit=1000)
@@ -219,10 +345,24 @@ class MemoryManager:
             s = sent.strip()
             if not s:
                 continue
-            if re.search(r"我(喜欢|爱|讨厌|不喜欢)", s):
+            
+            # 1. 显式要求记住
+            if "记住" in s:
+                 clean_s = s.replace("记住", "").strip()
+                 if clean_s:
+                    memories.append({"type": "explicit", "content": clean_s})
+            
+            # 2. 偏好 (Preferences)
+            if re.search(r"我(喜欢|爱|讨厌|不喜欢|想要|希望|不希望)", s):
                 memories.append({"type": "preference", "content": s})
-            if re.search(r"我叫|我的名字是|我在(\S+?)上班", s):
+                
+            # 3. 事实 (Facts) - 扩展正则
+            # 匹配：我叫...，我是...，我的...是...，我在...
+            if re.search(r"我(叫|姓|是)|我的|我在", s):
+                # 排除一些常见的情绪表达，避免把“我是傻瓜”存进去（虽然这也算事实？）
+                # 简单过滤短句可能不够，暂且信任用户输入
                 memories.append({"type": "fact", "content": s})
+                
         return memories
 
     def extract_self_memories(self, text: str) -> List[Dict[str, str]]:
@@ -232,7 +372,8 @@ class MemoryManager:
             s = sent.strip()
             if not s:
                 continue
-            if re.search(r"我(会|答应|决定|记得|提醒)", s):
+            # 助手承诺或行为
+            if re.search(r"我(会|答应|决定|记得|提醒|已经)", s):
                 memories.append({"type": "episode", "content": s})
         return memories
 
@@ -243,7 +384,7 @@ class MemoryManager:
 
 
 class NullMemoryManager:
-    def add_memory(self, text: str, memory_type: str, subject: str) -> str:
+    def add_memory(self, text: str, memory_type: str, subject: str, importance: int = 1) -> str:
         return ""
 
     def list_memories(

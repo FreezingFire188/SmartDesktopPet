@@ -253,6 +253,10 @@ class SettingsWindow(QWidget):
         self.ocr_interval_spin.setRange(60, 3600)
         self.ocr_interval_spin.setSuffix(" 秒")
         
+        self.asr_correction_check = QCheckBox("启用语音识别纠错 (ASR Correction)")
+        asr_info = QLabel("使用 LLM 修正语音识别结果，可能增加延迟。")
+        asr_info.setStyleSheet("color: gray;")
+
         info_label = QLabel("注意：开启 OCR 可能会增加 CPU 占用。截屏数据仅在内存中处理，不会保存到硬盘。")
         info_label.setWordWrap(True)
         info_label.setStyleSheet("color: gray;")
@@ -260,6 +264,9 @@ class SettingsWindow(QWidget):
         layout.addRow("", self.ocr_check)
         layout.addRow("检测间隔:", self.ocr_interval_spin)
         layout.addRow(info_label)
+        layout.addRow(QLabel("")) # Spacer
+        layout.addRow("", self.asr_correction_check)
+        layout.addRow("", asr_info)
         
         self.perception_tab.setLayout(layout)
 
@@ -319,6 +326,7 @@ class SettingsWindow(QWidget):
         # Perception
         self.ocr_check.setChecked(config.perception.enable_ocr)
         self.ocr_interval_spin.setValue(config.perception.ocr_interval)
+        self.asr_correction_check.setChecked(config.voice.enable_asr_correction)
         
         # MCP
         self.mcp_list.clear()
@@ -365,6 +373,7 @@ class SettingsWindow(QWidget):
             # Perception
             config.perception.enable_ocr = self.ocr_check.isChecked()
             config.perception.ocr_interval = self.ocr_interval_spin.value()
+            config.voice.enable_asr_correction = self.asr_correction_check.isChecked()
             
             config_manager.save_config()
             self.settings_saved.emit()

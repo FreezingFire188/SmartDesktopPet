@@ -38,11 +38,20 @@ def main():
     
     # Reset transparency state when settings window is closed
     settings.closed.connect(pet.reset_transparency_state)
+    chat.closed.connect(pet.reset_transparency_state)
     
     pet.show()
     
     # Cleanup on exit
     def cleanup():
+        print("Starting application cleanup...")
+        if agent:
+            try:
+                print("Summarizing and saving memories...")
+                agent.summarize_and_save_memories()
+            except Exception as e:
+                print(f"Error saving memories: {e}")
+
         for client in agent.mcp_clients:
             client.close()
             
