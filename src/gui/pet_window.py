@@ -66,11 +66,15 @@ class ASRCorrectionWorker(QThread):
 class PetWindow(QWidget):
     open_settings_signal = pyqtSignal()
     open_chat_signal = pyqtSignal()
+    consolidation_finished_signal = pyqtSignal(str) # 新增信号
 
     def __init__(self, agent=None):
         super().__init__()
         self.config = config_manager.get_config()
         self.agent = agent
+        
+        # Connect consolidation signal
+        self.consolidation_finished_signal.connect(self.on_consolidation_finished)
         
         # 初始化语音引擎
         self.tts_engine = TTSEngine()
@@ -695,16 +699,45 @@ class PetWindow(QWidget):
         reset_action = QAction("重置位置", self)
         reset_action.triggered.connect(lambda: self.move(100, 100))
 
+        consolidate_action = QAction("整理记忆", self)
+        consolidate_action.triggered.connect(self.consolidate_memories)
+
         quit_action = QAction("退出", self)
-        quit_action.triggered.connect(QApplication.instance().quit)
+        quit_action.triggered.connect(self.cleanup_and_exit)
         
         menu.addAction(chat_action)
         menu.addAction(settings_action)
         menu.addAction(reset_action)
+        menu.addAction(consolidate_action)
         menu.addSeparator()
         menu.addAction(quit_action)
         
         menu.exec_(pos)
         
+    def consolidate_memories(self):
+        if not self.agent:
+            return
+        self.chat_bubble.set_text("正在整理记忆...", animate=True)
+        
+        import threading
+        def run_consolidation():
+            try:
+                print("[UI] Starting consolidation thread...")
+                result = self.agent.consolidate_memories()
+                print(f"[UI] Consolidation done: {result}")
+                self.consolidation_finished_signal.emit(result)
+            except Exception as e:
+                print(f"[UI] Consolidation thread error: {e}")
+                import traceback
+                traceback.print_exc()
+                self.consolidation_finished_signal.emit(f"整理出错: {str(e)}")
+            
+        t = threading.Thread(target=run_consolidation)
+        t.daemon = True # Ensure thread dies if app exits
+        t.start()
+        
+    def on_consolidation_finished(self, result: str):
+        self.chat_bubble.set_text(result, animate=True)
+
     def reload_config(self):
         self.config = config_manager.get_config()

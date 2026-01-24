@@ -51,8 +51,50 @@ class MemoryManager:
             return None
 
     def add_memory(self, text: str, memory_type: str, subject: str, importance: int = 1) -> str:
-        mem_id = str(uuid.uuid4())
+        """
+        添加新记忆。如果存在高度相似的记忆，则进行合并强化 (Upsert)。
+        """
         now = time.time()
+        
+        # 1. Check for duplicates / similarity
+        # 只有同类型、同主题的才尝试合并
+        try:
+            results = self.collection.query(
+                query_texts=[text],
+                n_results=1,
+                where={"$and": [{"type": memory_type}, {"subject": subject}]},
+                include=["metadatas", "distances", "documents"]
+            )
+            
+            ids = results.get("ids", [[]])[0]
+            dists = results.get("distances", [[]])[0]
+            
+            # 阈值判定：如果距离很近（例如 < 0.3），视为同一记忆的重复提及
+            # L2 distance: 0 is identical.
+            if ids and dists[0] < 0.3:
+                existing_id = ids[0]
+                meta = results.get("metadatas", [[]])[0][0]
+                
+                # Merge / Reinforce
+                new_count = meta.get("access_count", 1) + 1
+                # 提升重要性：每次重复提及，重要性微涨，上限 5
+                old_imp = meta.get("importance", 1)
+                new_imp = min(5, old_imp + (importance * 0.5)) 
+                
+                # 更新元数据
+                meta["last_accessed"] = now
+                meta["access_count"] = new_count
+                meta["importance"] = new_imp
+                
+                self.collection.update(ids=[existing_id], metadatas=[meta])
+                # 可选：如果新文本更长更详细，也可以更新 documents。这里暂时保持原文本。
+                return existing_id
+                
+        except Exception as e:
+            print(f"[Memory] Upsert check failed: {e}")
+
+        # 2. Add new if not merged
+        mem_id = str(uuid.uuid4())
         self.collection.add(
             documents=[text],
             ids=[mem_id],
@@ -188,7 +230,8 @@ class MemoryManager:
             "content": m["content"],
             "type": m["meta"].get("type", ""),
             "subject": m["meta"].get("subject", ""),
-            "score": m["score"]
+            "score": m["score"],
+            "created_at": m["meta"].get("created_at", 0)
         } for m in top_memories]
 
     def query(
@@ -289,7 +332,36 @@ class MemoryManager:
         # 检索与当前输入最相关的过往记忆
         relevant_memories = self.retrieve_relevant_memories(user_input, limit=5)
         
-        mem_text = "\n".join([f"- {m['content']}" for m in relevant_memories])
+        mem_lines = []
+        now = time.time()
+        
+        for m in relevant_memories:
+            # 1. 计算时间描述
+            created_at = m.get("created_at", 0)
+            diff = now - created_at
+            if diff < 60:
+                time_str = "刚刚"
+            elif diff < 3600:
+                time_str = f"{int(diff/60)}分钟前"
+            elif diff < 86400:
+                time_str = f"{int(diff/3600)}小时前"
+            elif diff < 604800:
+                time_str = f"{int(diff/86400)}天前"
+            else:
+                time_str = "很久以前"
+                
+            # 2. 计算强度描述
+            score = m.get("score", 0)
+            if score > 0.8:
+                intensity = "清晰"
+            elif score > 0.5:
+                intensity = "模糊"
+            else:
+                intensity = "遥远"
+                
+            mem_lines.append(f"[{intensity} | {time_str}] {m['content']}")
+            
+        mem_text = "\n".join(mem_lines)
         
         return (
             f"[Self State] 心情:{mood_description} 因为:{mood_reason}\n"
@@ -322,21 +394,8 @@ class MemoryManager:
                 self.add_memory(clean_s, "explicit", "user", importance=5)
 
     def build_daily_diary(self, start_ts: float, end_ts: float) -> str:
-        entries = self.list_memories(limit=1000)
-        day_entries = [
-            e for e in entries
-            if start_ts <= float(e.get("created_at", 0.0)) <= end_ts
-        ]
-        if not day_entries:
-            return ""
-        user_lines = [e["content"] for e in day_entries if e.get("subject") == "user"]
-        self_lines = [e["content"] for e in day_entries if e.get("subject") == "self"]
-        parts = []
-        if user_lines:
-            parts.append("今天主人说：" + "；".join(user_lines))
-        if self_lines:
-            parts.append("我今天经历：" + "；".join(self_lines))
-        return "。".join(parts)
+        # Placeholder for removed diary logic, just in case called by legacy code
+        return ""
 
     def extract_user_memories(self, text: str) -> List[Dict[str, str]]:
         sentences = self._split_sentences(text)
@@ -364,6 +423,88 @@ class MemoryManager:
                 memories.append({"type": "fact", "content": s})
                 
         return memories
+
+    def consolidate_memories(self, history: List[Dict[str, Any]], llm_client: Any) -> str:
+        """
+        记忆整理 (Phase 3 Consolidation)
+        从对话历史中提取 Facts，存入长期记忆，并返回整理报告。
+        """
+        # 1. Filter valid dialogue
+        dialogue = []
+        for msg in history:
+            if msg.get("role") in ["user", "assistant"]:
+                content = msg.get("content", "")
+                if content:
+                    dialogue.append(f"{msg['role']}: {content}")
+        
+        if not dialogue:
+            return "无对话记录，无需整理。"
+            
+        text_block = "\n".join(dialogue)
+        
+        # 2. Build Extraction Prompt
+        prompt = (
+            "你是一个记忆整理专家。请分析以下对话记录，提取出有价值的信息。\n"
+            "请忽略寒暄、闲聊（如“你好”、“吃饭了吗”）。\n"
+            "重点关注：\n"
+            "1. 用户的个人信息（名字、职业、喜好、厌恶）。\n"
+            "2. 用户经历的重要事件（发生了什么事）。\n"
+            "3. 用户表达的观点或计划。\n\n"
+            "输出格式要求：请直接输出多条事实，每条一行，不要包含其他解释。\n"
+            "示例：\n"
+            "用户喜欢吃苹果\n"
+            "用户打算明天去爬山\n"
+            "用户养了一只叫旺财的狗\n\n"
+            f"对话记录:\n{text_block}"
+        )
+        
+        # 3. Call LLM
+        print("[Memory] Consolidating memories...")
+        try:
+            # Construct temp history for LLM call
+            msgs = [{"role": "user", "content": prompt}]
+            
+            # Using chat_non_stream if available or iterate chat
+            if hasattr(llm_client, "chat_non_stream"):
+                resp = llm_client.chat_non_stream(msgs)
+                raw_result = resp.get("content", "")
+            else:
+                raw_result = ""
+                for chunk in llm_client.chat(msgs):
+                    raw_result += chunk
+                    
+            # 4. Process Results
+            lines = raw_result.strip().split('\n')
+            added_count = 0
+            merged_count = 0
+            
+            for line in lines:
+                line = line.strip()
+                # Simple filter: remove bullet points
+                line = re.sub(r"^[\-\d\.]+\s*", "", line)
+                
+                if len(line) < 4: 
+                    continue
+                    
+                # Determine type roughly
+                mem_type = "fact"
+                importance = 3
+                if "喜欢" in line or "讨厌" in line or "爱" in line:
+                    mem_type = "preference"
+                    importance = 4
+                
+                # Upsert to Chroma
+                # Note: add_memory now handles upsert/merge logic
+                # We can try to detect if it returned the same ID (merged) or new (added)
+                # But here we simplify.
+                self.add_memory(line, mem_type, "user", importance)
+                added_count += 1
+                
+            return f"整理完成。从 {len(dialogue)} 条对话中提取了 {added_count} 条长期记忆。"
+            
+        except Exception as e:
+            print(f"[Memory] Consolidation failed: {e}")
+            return f"整理失败: {str(e)}"
 
     def extract_self_memories(self, text: str) -> List[Dict[str, str]]:
         sentences = self._split_sentences(text)
@@ -426,14 +567,8 @@ class NullMemoryManager:
     def record_interaction(self, user_input: str, assistant_response: str) -> None:
         return
 
-    def build_daily_diary(self, start_ts: float, end_ts: float) -> str:
-        return ""
-
-    def extract_user_memories(self, text: str) -> List[Dict[str, str]]:
-        return []
-
-    def extract_self_memories(self, text: str) -> List[Dict[str, str]]:
-        return []
+    def consolidate_memories(self, history: List[Dict[str, Any]], llm_client: Any) -> str:
+        return "NullMemoryManager: Cannot consolidate."
 
 
 _memory_manager: Optional[Union[MemoryManager, NullMemoryManager]] = None

@@ -47,10 +47,16 @@ def main():
         print("Starting application cleanup...")
         if agent:
             try:
-                print("Summarizing and saving memories...")
-                agent.summarize_and_save_memories()
+                # 尝试自动整理
+                # agent.consolidate_memories() 内部会自动判断是否达到整理阈值
+                print("[Cleanup] Checking for memory consolidation...")
+                result = agent.consolidate_memories()
+                print(f"[Cleanup] Consolidation result: {result}")
+                
+                # 再次保存 Session (consolidate_memories 内部其实已经调了，但双重保险无害)
+                agent.save_session()
             except Exception as e:
-                print(f"Error saving memories: {e}")
+                print(f"[Cleanup] Error saving memories: {e}")
 
         for client in agent.mcp_clients:
             client.close()

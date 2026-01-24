@@ -1,6 +1,7 @@
 import json
 import re
 import time
+import os
 from typing import List, Dict, Any, Generator
 from src.core.ollama_client import OllamaClient
 from src.core.online_client import OnlineClient
@@ -80,6 +81,9 @@ class Agent:
                         self.tools_map[tool["name"]] = (client, tool)
                 except Exception as e:
                     print(f"Error listing tools for {client.name}: {e}")
+        
+        # [新增] 尝试恢复上次会话
+        self.load_session()
 
     def chat(self, user_input: str) -> Generator[str, None, None]:
         self.history.append({"role": "user", "content": user_input})
@@ -222,13 +226,71 @@ class Agent:
             except ValueError:
                 pass
 
+    def load_session(self) -> None:
+        """加载最近的对话会话历史"""
+        if self.config.memory.persist_directory:
+             persist_dir = os.path.dirname(self.config.memory.persist_directory)
+        else:
+             persist_dir = "./data"
+        
+        session_file = os.path.join(persist_dir, "session_history.json")
+        
+        if not os.path.exists(session_file):
+            return
+
+        try:
+            with open(session_file, "r", encoding="utf-8") as f:
+                saved_history = json.load(f)
+            
+            # 过滤有效角色，防止坏数据
+            valid_roles = ["user", "assistant", "tool"]
+            loaded_msgs = [msg for msg in saved_history if msg.get("role") in valid_roles]
+            
+            # 限制加载条数（防止 Context 爆炸）
+            if len(loaded_msgs) > 40:
+                loaded_msgs = loaded_msgs[-40:]
+            
+            if loaded_msgs:
+                print(f"[Agent] Loaded {len(loaded_msgs)} messages from previous session.")
+                self.history.extend(loaded_msgs)
+                
+        except Exception as e:
+            print(f"[Agent] Failed to load session history: {e}")
+
+    def save_session(self) -> None:
+        """保存当前会话历史"""
+        if self.config.memory.persist_directory:
+             persist_dir = os.path.dirname(self.config.memory.persist_directory)
+        else:
+             persist_dir = "./data"
+             
+        session_file = os.path.join(persist_dir, "session_history.json")
+        
+        try:
+            # 只保存非 system 消息
+            to_save = [msg for msg in self.history if msg.get("role") != "system"]
+            
+            # 限制保存条数（保留最近 100 条用于归档，加载时再截断）
+            if len(to_save) > 100:
+                to_save = to_save[-100:]
+            
+            os.makedirs(persist_dir, exist_ok=True)
+            with open(session_file, "w", encoding="utf-8") as f:
+                json.dump(to_save, f, ensure_ascii=False, indent=2)
+                
+        except Exception as e:
+            print(f"[Agent] Failed to save session history: {e}")
+
     def _post_process_interaction(self, user_input: str, assistant_response: str) -> None:
-        self.memory_manager.record_interaction(user_input, assistant_response)
+        # [修改] 不再实时写入 ChromaDB (RAG)，只记录到 session_history
+        # self.memory_manager.record_interaction(user_input, assistant_response)
+        
         tags = re.findall(r"\[([A-Za-z]+)\]", assistant_response)
         for tag in tags:
             self.emotion_state_manager.update_from_tag(tag)
-        # 移除自动日记生成，改为退出时统一生成
-        # self._try_generate_daily_diary()
+        
+        # [新增] 实时保存会话状态
+        self.save_session()
 
     def correct_asr(self, text: str) -> str:
         """
@@ -273,75 +335,42 @@ class Agent:
             print(f"[Agent] ASR Correction failed: {e}")
             return text
 
-    def summarize_and_save_memories(self) -> str:
+    def consolidate_memories(self) -> str:
         """
-        汇总当前会话的记忆并写入长期记忆。
-        返回生成的日记内容。
+        触发记忆整理：提取事实存入长期记忆，并清理旧会话。
+        逻辑：
+        1. 仅整理未归档的对话。
+        2. 整理后，清除这些记录，仅保留最近 20 条作为上下文。
         """
-        # 1. 提取对话内容 (只保留 user 和 assistant)
-        dialogue = []
-        for msg in self.history:
-            if msg["role"] in ["user", "assistant"]:
-                dialogue.append(f"{msg['role']}: {msg['content']}")
+        # 截断阈值
+        KEEP_COUNT = 20
         
-        if not dialogue:
-            print("No dialogue to summarize.")
-            return ""
-
-        dialogue_text = "\n".join(dialogue)
+        # 1. 识别需要整理的记录
+        # 我们假设 history 中除了 system prompt 外，都是未整理或需要保留的
+        # 为了避免“重复整理”，我们只整理 [:-KEEP_COUNT] 的部分
+        # 剩下的 KEEP_COUNT 条留给下一次作为上下文，同时也还没变成“长期记忆”
         
-        # 2. 构建 Prompt
-        prompt = (
-            "请根据以下的对话记录，以第一人称（我）的口吻写一篇简短的日记（100字左右）。"
-            "总结今天发生的事情、互动的关键点以及我的心情变化。"
-            "不要包含对话的原文，而是提炼成叙事。"
-            f"\n\n对话记录:\n{dialogue_text}"
-        )
+        system_prompt_msg = self.history[0] if self.history and self.history[0]["role"] == "system" else None
+        user_assistant_msgs = [m for m in self.history if m.get("role") in ["user", "assistant"]]
         
-        print("Generating daily summary...")
-        try:
-            # 3. 调用 LLM
-            # 使用临时 history 进行生成，不污染主 history
-            temp_history = [{"role": "user", "content": prompt}]
+        if len(user_assistant_msgs) <= KEEP_COUNT:
+            return "对话积累不足，暂无需整理。"
             
-            # 这里的 llm.chat 可能返回 generator，我们需要拼接
-            # 无论 llm_client 类型如何，我们都尝试迭代
-            response_chunks = self.llm.chat(temp_history)
-            diary = ""
-            for chunk in response_chunks:
-                diary += chunk
-            
-            if diary:
-                # 4. 存入记忆
-                print(f"Saving diary: {diary[:50]}...")
-                self.memory_manager.add_memory(
-                    content=diary,
-                    memory_type="diary",
-                    subject="self"
-                )
-                return diary
-        except Exception as e:
-            print(f"Error generating summary: {e}")
+        # 待整理部分：除了最后 KEEP_COUNT 条之外的所有
+        to_consolidate = user_assistant_msgs[:-KEEP_COUNT]
+        # 保留部分：最后 KEEP_COUNT 条
+        to_keep = user_assistant_msgs[-KEEP_COUNT:]
         
-        return ""
-
-    def _try_generate_daily_diary(self) -> None:
-        now_ts = time.time()
-        if not self.emotion_state_manager.should_generate_daily_diary(now_ts):
-            return
-        local_struct = time.localtime(now_ts)
-        start_struct = time.struct_time((
-            local_struct.tm_year,
-            local_struct.tm_mon,
-            local_struct.tm_mday,
-            0, 0, 0,
-            local_struct.tm_wday,
-            local_struct.tm_yday,
-            local_struct.tm_isdst,
-        ))
-        start_ts = time.mktime(start_struct)
-        end_ts = start_ts + 86399
-        diary_text = self.memory_manager.build_daily_diary(start_ts, end_ts)
-        if diary_text:
-            self.memory_manager.add_memory(diary_text, "episode", "self")
-            self.emotion_state_manager.mark_diary_generated(now_ts)
+        # 2. 执行整理
+        result = self.memory_manager.consolidate_memories(to_consolidate, self.llm)
+        
+        # 3. 重建 History (清理旧记录)
+        new_history = []
+        if system_prompt_msg:
+            new_history.append(system_prompt_msg)
+        new_history.extend(to_keep)
+        
+        self.history = new_history
+        self.save_session() # 覆盖保存，旧记录被剔除
+        
+        return f"{result} (已归档 {len(to_consolidate)} 条记录)"
