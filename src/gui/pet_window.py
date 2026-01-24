@@ -1,5 +1,7 @@
 import sys
 import os
+import time
+import random
 from PyQt5.QtWidgets import QWidget, QVBoxLayout, QMenu, QAction, QApplication
 from PyQt5.QtCore import Qt, QPoint, pyqtSignal, QUrl, QTimer, QObject, pyqtSlot, QEvent, QRect
 from PyQt5.QtGui import QCursor, QMouseEvent, QPainterPath, QRegion, QBitmap, QPainter
@@ -101,12 +103,19 @@ class PetWindow(QWidget):
         self.tray = SystemTray(self)
         self.tray.restore_signal.connect(self.toggle_visibility)
         self.tray.lock_signal.connect(self.set_lock_mode)
+        self.tray.quit_signal.connect(self.cleanup_and_exit)
 
         # Conversation State Management
         self.is_in_conversation_mode = False
         self.conversation_timer = QTimer(self)
         self.conversation_timer.setSingleShot(True)
         self.conversation_timer.timeout.connect(self.end_conversation_mode)
+
+        # Autonomous Behavior
+        self.last_interaction_time = time.time()
+        self.idle_timer = QTimer(self)
+        self.idle_timer.timeout.connect(self.on_idle_timeout)
+        self.idle_timer.start(10000) # Check every 10s
 
     def initUI(self):
         # Window Flags
@@ -180,6 +189,75 @@ class PetWindow(QWidget):
         region = QRegion(path.toFillPolygon().toPolygon())
         self.setMask(region)
 
+    def on_idle_timeout(self):
+        """Check if we should trigger autonomous behavior"""
+        # If in conversation or chatting, do not interrupt
+        if self.is_in_conversation_mode or (hasattr(self, 'worker') and self.worker and self.worker.isRunning()):
+            return
+            
+        idle_duration = time.time() - self.last_interaction_time
+        
+        # 5 minutes (300s) threshold
+        if idle_duration > 300:
+            if random.random() < 0.3: # 30% chance to do a random motion
+                self.trigger_random_action()
+            elif random.random() < 0.05: # 5% chance to say something
+                self.trigger_autonomous_chat()
+
+    def trigger_random_action(self):
+        """Play a random idle motion"""
+        if self.webview.page():
+            print("[Idle] Triggering random motion")
+            # Calling setState('Idle') in JS which picks a random motion with Idle tag
+            self.webview.page().runJavaScript("setState('Idle');")
+            # Update time to avoid spamming
+            self.last_interaction_time = time.time() - 200 # Reset to 200s so we can trigger again sooner than 300s
+
+    def trigger_autonomous_chat(self):
+        """Proactively say something"""
+        print("[Idle] Triggering autonomous chat")
+        
+        # Simple predefined list for now, to be safe
+        greetings = [
+            "有点无聊了呢...",
+            "你在忙什么呀？",
+            "要注意休息哦！",
+            "哼，都不理我...",
+            "发呆中..."
+        ]
+        text = random.choice(greetings)
+        
+        # Display and speak
+        self.chat_bubble.set_text(text, animate=True)
+        if hasattr(self, 'tts_engine'):
+             self.tts_engine.speak(text)
+             
+        # Reset full timer
+        self.last_interaction_time = time.time()
+
+    def cleanup_and_exit(self):
+        """Exit application with cleanup"""
+        print("Exiting...")
+        self.hide()
+        self.chat_bubble.hide()
+        self.input_bar.hide()
+        
+        # Show a tray message
+        if self.tray.isVisible():
+            self.tray.showMessage("智能桌宠", "正在整理今天的记忆，请稍候...", QSystemTrayIcon.Information, 3000)
+        
+        # Process events to ensure UI updates happen
+        QApplication.processEvents()
+        
+        if self.agent:
+            try:
+                # 阻塞式调用，确保在退出前完成
+                self.agent.summarize_and_save_memories()
+            except Exception as e:
+                print(f"Error saving memories: {e}")
+        
+        QApplication.instance().quit()
+
     def toggle_visibility(self):
         if self.isVisible():
             self.hide()
@@ -241,6 +319,7 @@ class PetWindow(QWidget):
 
     def handle_user_input(self, text):
         print(f"[Main] Processing user input: {text}")
+        self.last_interaction_time = time.time()
         if not self.agent:
             self.chat_bubble.set_text("Agent not initialized")
             return
@@ -346,6 +425,9 @@ class PetWindow(QWidget):
 
     def eventFilter(self, source, event):
         # Handle dragging manually since WebEngine eats events
+        if event.type() in [QEvent.MouseButtonPress, QEvent.MouseButtonDblClick]:
+            self.last_interaction_time = time.time()
+            
         if event.type() == QEvent.MouseButtonPress:
             if event.button() == Qt.LeftButton:
                 self.drag_start_pos = event.globalPos()

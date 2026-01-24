@@ -10,3 +10,5 @@ venv/
 config.json
 *.log
 temp_tts.mp3
+data/
+pet_state.json

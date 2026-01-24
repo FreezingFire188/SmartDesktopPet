@@ -1,8 +1,12 @@
 import json
+import re
+import time
 from typing import List, Dict, Any, Generator
 from src.core.ollama_client import OllamaClient
 from src.core.online_client import OnlineClient
 from src.core.mcp_client import MCPClient
+from src.core.emotion_state import get_emotion_state_manager
+from src.core.memory_manager import get_memory_manager
 from src.config import config_manager
 from src.utils.text_filter import ThinkingFilter, StopSequenceFilter, remove_think_tag
 
@@ -14,6 +18,8 @@ class Agent:
         self.tools_map = {} # tool_name -> (client, tool_def)
         self.history = []
         self.stop_words = []
+        self.emotion_state_manager = get_emotion_state_manager()
+        self.memory_manager = get_memory_manager()
         
         # Initialize
         self.reload()
@@ -77,6 +83,20 @@ class Agent:
 
     def chat(self, user_input: str) -> Generator[str, None, None]:
         self.history.append({"role": "user", "content": user_input})
+
+        context_message = None
+        try:
+            state = self.emotion_state_manager.get_state()
+            mood_desc = self.emotion_state_manager.mood_description()
+            memory_context = self.memory_manager.build_context(
+                user_input,
+                mood_desc,
+                state.last_mood_reason,
+            )
+            context_message = {"role": "system", "content": memory_context}
+            self.history.insert(len(self.history) - 1, context_message)
+        except Exception:
+            context_message = None
         
         # Prepare tools for LLM
         llm_tools = []
@@ -161,6 +181,7 @@ class Agent:
                             content = content.split(stop)[0]
                     
                     self.history.append({"role": "assistant", "content": content})
+                    self._post_process_interaction(user_input, content)
                     yield content
                     break
             else:
@@ -193,4 +214,91 @@ class Agent:
                     yield remaining_stop
 
                 self.history.append({"role": "assistant", "content": full_content})
+                self._post_process_interaction(user_input, full_content)
                 break
+        if context_message is not None:
+            try:
+                self.history.remove(context_message)
+            except ValueError:
+                pass
+
+    def _post_process_interaction(self, user_input: str, assistant_response: str) -> None:
+        self.memory_manager.record_interaction(user_input, assistant_response)
+        tags = re.findall(r"\[([A-Za-z]+)\]", assistant_response)
+        for tag in tags:
+            self.emotion_state_manager.update_from_tag(tag)
+        # 移除自动日记生成，改为退出时统一生成
+        # self._try_generate_daily_diary()
+
+    def summarize_and_save_memories(self) -> str:
+        """
+        汇总当前会话的记忆并写入长期记忆。
+        返回生成的日记内容。
+        """
+        # 1. 提取对话内容 (只保留 user 和 assistant)
+        dialogue = []
+        for msg in self.history:
+            if msg["role"] in ["user", "assistant"]:
+                dialogue.append(f"{msg['role']}: {msg['content']}")
+        
+        if not dialogue:
+            print("No dialogue to summarize.")
+            return ""
+
+        dialogue_text = "\n".join(dialogue)
+        
+        # 2. 构建 Prompt
+        prompt = (
+            "请根据以下的对话记录，以第一人称（我）的口吻写一篇简短的日记（100字左右）。"
+            "总结今天发生的事情、互动的关键点以及我的心情变化。"
+            "不要包含对话的原文，而是提炼成叙事。"
+            f"\n\n对话记录:\n{dialogue_text}"
+        )
+        
+        print("Generating daily summary...")
+        try:
+            # 3. 调用 LLM
+            # 使用临时 history 进行生成，不污染主 history
+            temp_history = [{"role": "user", "content": prompt}]
+            
+            # 这里的 llm.chat 可能返回 generator，我们需要拼接
+            # 无论 llm_client 类型如何，我们都尝试迭代
+            response_chunks = self.llm.chat(temp_history)
+            diary = ""
+            for chunk in response_chunks:
+                diary += chunk
+            
+            if diary:
+                # 4. 存入记忆
+                print(f"Saving diary: {diary[:50]}...")
+                self.memory_manager.add_memory(
+                    content=diary,
+                    memory_type="diary",
+                    subject="self"
+                )
+                return diary
+        except Exception as e:
+            print(f"Error generating summary: {e}")
+        
+        return ""
+
+    def _try_generate_daily_diary(self) -> None:
+        now_ts = time.time()
+        if not self.emotion_state_manager.should_generate_daily_diary(now_ts):
+            return
+        local_struct = time.localtime(now_ts)
+        start_struct = time.struct_time((
+            local_struct.tm_year,
+            local_struct.tm_mon,
+            local_struct.tm_mday,
+            0, 0, 0,
+            local_struct.tm_wday,
+            local_struct.tm_yday,
+            local_struct.tm_isdst,
+        ))
+        start_ts = time.mktime(start_struct)
+        end_ts = start_ts + 86399
+        diary_text = self.memory_manager.build_daily_diary(start_ts, end_ts)
+        if diary_text:
+            self.memory_manager.add_memory(diary_text, "episode", "self")
+            self.emotion_state_manager.mark_diary_generated(now_ts)

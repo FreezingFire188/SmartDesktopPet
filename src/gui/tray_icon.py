@@ -9,6 +9,7 @@ class SystemTray(QSystemTrayIcon):
     """
     restore_signal = pyqtSignal()
     lock_signal = pyqtSignal(bool) # True: Locked (Click-through), False: Unlocked
+    quit_signal = pyqtSignal()
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -34,7 +35,7 @@ class SystemTray(QSystemTrayIcon):
         
         # 退出
         self.quit_action = QAction("退出", self)
-        self.quit_action.triggered.connect(QApplication.instance().quit)
+        self.quit_action.triggered.connect(self.quit_signal.emit)
         
         self.menu.addAction(self.restore_action)
         self.menu.addAction(self.lock_action)

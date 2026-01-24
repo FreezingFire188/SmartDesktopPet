@@ -5,8 +5,41 @@ from PyQt5.QtWidgets import (
     QComboBox, QGroupBox, QProgressBar, QTableWidget, QTableWidgetItem,
     QHeaderView
 )
-from PyQt5.QtCore import pyqtSignal, Qt
+from PyQt5.QtCore import pyqtSignal, Qt, QThread
 from src.config import config_manager, MCPServerConfig
+from src.core.emotion_state import get_emotion_state_manager
+from src.core.memory_manager import get_memory_manager
+
+
+class MemoryLoadWorker(QThread):
+    loaded = pyqtSignal(list, str)
+
+    def __init__(self, memory_manager) -> None:
+        super().__init__()
+        self.memory_manager = memory_manager
+
+    def run(self) -> None:
+        try:
+            entries = self.memory_manager.list_memories()
+            self.loaded.emit(entries, "")
+        except Exception as e:
+            self.loaded.emit([], str(e))
+
+
+class MemoryDeleteWorker(QThread):
+    deleted = pyqtSignal(str, str)
+
+    def __init__(self, memory_manager, mem_id: str) -> None:
+        super().__init__()
+        self.memory_manager = memory_manager
+        self.mem_id = mem_id
+
+    def run(self) -> None:
+        try:
+            self.memory_manager.delete_memory(self.mem_id)
+            self.deleted.emit(self.mem_id, "")
+        except Exception as e:
+            self.deleted.emit(self.mem_id, str(e))
 
 class SettingsWindow(QWidget):
     settings_saved = pyqtSignal()
@@ -16,6 +49,10 @@ class SettingsWindow(QWidget):
         super().__init__()
         self.setWindowTitle("智能桌宠 - 配置中心")
         self.resize(800, 600)
+        self.emotion_state_manager = get_emotion_state_manager()
+        self.memory_manager = get_memory_manager()
+        self.memory_loader = None
+        self.memory_deleter = None
         self.initUI()
 
     def closeEvent(self, event):
@@ -204,6 +241,8 @@ class SettingsWindow(QWidget):
         layout.addWidget(state_group)
         layout.addWidget(mem_group)
         self.memory_state_tab.setLayout(layout)
+        self.refresh_mem_btn.clicked.connect(self.refresh_memories)
+        self.del_mem_btn.clicked.connect(self.delete_selected_memory)
 
     # --- Tab 4: Perception ---
     def init_perception_tab(self):
@@ -286,10 +325,11 @@ class SettingsWindow(QWidget):
         for server in config.mcp_servers:
             self.mcp_list.addItem(f"{server.name} ({server.command})")
             
-        # Mock State (Since we don't have real state yet)
-        self.mood_bar.setValue(85)
-        self.intimacy_bar.setValue(120)
-        self.energy_bar.setValue(60)
+        state = self.emotion_state_manager.get_state()
+        self.mood_bar.setValue(state.mood)
+        self.intimacy_bar.setValue(state.intimacy)
+        self.energy_bar.setValue(state.energy)
+        self.refresh_memories()
 
     def save_settings(self):
         config = config_manager.get_config()
@@ -340,3 +380,51 @@ class SettingsWindow(QWidget):
             config = config_manager.get_config()
             del config.mcp_servers[row]
             self.mcp_list.takeItem(row)
+
+    def refresh_memories(self) -> None:
+        if self.memory_loader and self.memory_loader.isRunning():
+            return
+        self.refresh_mem_btn.setEnabled(False)
+        self.memory_loader = MemoryLoadWorker(self.memory_manager)
+        self.memory_loader.loaded.connect(self.on_memories_loaded)
+        self.memory_loader.start()
+
+    def on_memories_loaded(self, entries: list, error: str) -> None:
+        self.refresh_mem_btn.setEnabled(True)
+        if error:
+            QMessageBox.warning(self, "错误", f"记忆加载失败: {error}")
+            return
+        self.mem_table.setRowCount(0)
+        for entry in entries:
+            row = self.mem_table.rowCount()
+            self.mem_table.insertRow(row)
+            self.mem_table.setItem(row, 0, QTableWidgetItem(str(entry.get("id", ""))))
+            self.mem_table.setItem(row, 1, QTableWidgetItem(str(entry.get("type", ""))))
+            self.mem_table.setItem(row, 2, QTableWidgetItem(str(entry.get("content", ""))))
+
+    def delete_selected_memory(self) -> None:
+        row = self.mem_table.currentRow()
+        if row < 0:
+            QMessageBox.information(self, "提示", "请选择要删除的记忆")
+            return
+        mem_id_item = self.mem_table.item(row, 0)
+        if mem_id_item is None:
+            QMessageBox.warning(self, "错误", "未找到记忆 ID")
+            return
+        mem_id = mem_id_item.text().strip()
+        if not mem_id:
+            QMessageBox.warning(self, "错误", "未找到记忆 ID")
+            return
+        if self.memory_deleter and self.memory_deleter.isRunning():
+            return
+        self.del_mem_btn.setEnabled(False)
+        self.memory_deleter = MemoryDeleteWorker(self.memory_manager, mem_id)
+        self.memory_deleter.deleted.connect(self.on_memory_deleted)
+        self.memory_deleter.start()
+
+    def on_memory_deleted(self, mem_id: str, error: str) -> None:
+        self.del_mem_btn.setEnabled(True)
+        if error:
+            QMessageBox.warning(self, "错误", f"删除失败: {error}")
+            return
+        self.refresh_memories()
